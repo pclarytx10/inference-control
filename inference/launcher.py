@@ -9,12 +9,14 @@ A profile is ~/inference-profiles/NAME.json: title, engine, model, port, health,
   launcher.py set NAME            change settings listed in catalog.py (value null = remove, the engine default applies); JSON on stdin
   launcher.py revert NAME         undo the last edit (the last 10 versions are kept in ~/inference-profiles/.backup)
   launcher.py delete NAME         delete a copy (never a built-in profile, never the active one)
+  launcher.py detect [--write] [--consolidate]   propose a config, profiles and model moves for this box as JSON; --write creates the
+                                  missing files, --consolidate moves stray model files into the model folders (see detect.py)
 Web/CLI callers only ever pass a profile NAME and declared setting values; commands come from the saved files, never from a request.
 Settings a profile exposes are listed under "params" (label, type int|enum|model, limits, and where the value lives: an argv flag,
 a key in a Radiance YAML file, or a key in a Strata JSON file). Values are validated against those limits."""
 import fcntl, json, os, re, shutil, socket, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import catalog
+import boxconfig, catalog
 
 HOME = os.path.expanduser("~")
 PD = f"{HOME}/inference-profiles"
@@ -22,7 +24,6 @@ ACTIVE, STATE, LOCK, LOG = f"{PD}/active", f"{PD}/state.json", f"{PD}/.lock", f"
 UNIT = "inference.service"
 LEGACY = ["strata@inkling.service", "q27-bench.service", "radiance-bench.service"]
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}$")
-MODEL_DIRS = ["/opt/models/gguf", "/opt/models/rad", "/opt/models/strata"]
 
 
 def ex(s):
@@ -135,8 +136,10 @@ def cmd_check(sel):
 
 def model_files(ext):
     out = []
-    for base in MODEL_DIRS:
-        for root, dirs, files in os.walk(base):
+    for md in boxconfig.load()["model_dirs"]:
+        if ext not in md["extensions"]:
+            continue
+        for root, dirs, files in os.walk(ex(md["path"])):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             out += [os.path.join(root, f) for f in files if f.endswith(ext) and os.path.getsize(os.path.join(root, f)) > 200 * 1024 * 1024]
     return sorted(out)
@@ -497,6 +500,9 @@ if __name__ == "__main__":
         sys.exit(cmd_check(a[1:]))
     elif a[:1] == ["list"]:
         cmd_list()
+    elif a[:1] == ["detect"] and set(a[1:]) <= {"--write", "--consolidate"}:
+        import detect
+        print(json.dumps(detect.run(PD, problems, write="--write" in a, move_models="--consolidate" in a), indent=1))
     elif a[:1] == ["copy"] and len(a) == 3:
         cmd_copy(a[1], a[2])
     elif a[:1] == ["set"] and len(a) == 2:

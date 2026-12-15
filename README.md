@@ -2,7 +2,7 @@
 
 Per-server control for a GPU inference box: one service that runs whichever engine **profile** is active, a web page to see and change what is running, GPU power-limit control, and an **MCP endpoint** so an agent can do the same with typed, validated tools instead of a shell.
 
-Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the engine list, model folders and example profiles are the author's and have to be adapted to each machine. The installer does not generate them: an AI agent following [AGENTS.md](AGENTS.md) does that adaptation by inspecting the box, writing the profiles, and editing the engine and model-folder lists (which are in the source), asking a human before anything privileged. Without an agent, edit them by hand.
+Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the built-in engine list and example profiles are the author's. For another machine, `launcher.py detect` proposes a config file and profiles from what is installed (see [Config and detection](#config-and-detection)); an AI agent following [AGENTS.md](AGENTS.md) reviews them with you, asking before anything privileged. Without an agent, review them by hand.
 
 ![The status page: profiles, GPU graphs, tiles and the power-limit control](docs/images/status-page.png)
 
@@ -32,6 +32,9 @@ What that means for the design:
 | `inference/launcher.py` | The profile engine: `list`, `check`, `copy`, `set`, `revert`, `delete`, `switch`, `run`. Runs engines from saved profiles; validates every edit |
 | `inference/catalog.py` | The whitelist of settings each engine kind lets a profile change, with types and limits (llama.cpp 39, Radiance 36, Strata 15). Checked against each engine's own `--help` |
 | `inference/profiles/` | Example profiles (Strata, llama.cpp, Radiance). These are the author's; replace them with yours |
+| `inference/boxconfig.py` | The per-box config file: engines, model folders, ports, GPU |
+| `inference/detect.py`, `inference/consolidate.py` | `launcher.py detect`: proposes config and profiles, and moves stray model files into the model folders |
+| `tests/` | Unit tests: `python3 -m unittest discover tests` |
 | `inference/inference.service` | The one systemd unit that runs the active profile |
 | `gpu-power/` | Root helper and boot unit for the GPU power limit (AMD, via the `power1_cap` hwmon file) |
 | `scripts/install.sh` | Installer |
@@ -53,13 +56,38 @@ The installer copies files to the invoking user's home, installs the units, a ro
 
 To update a box later: `git pull`, then `sudo scripts/install.sh` again, then `systemctl --user restart engine-status` to load the new page code. The installer rewrites code, units and sudoers rules from the repo but leaves your profiles, login, tokens and the running model alone; `inference.service` keeps running until you restart or switch it.
 
-Engine locations and model folders are listed near the top of `status-page/server.py` (`ENGINES`, `MODEL_DIRS`) and in `inference/launcher.py` (`MODEL_DIRS`). Model files are expected under `/opt/models`.
+## Config and detection
+
+What differs between boxes is in `~/.config/inference-control/config.json` (or `$INFERENCE_CONTROL_CONFIG`). The status page, launcher and installer read it. It holds no secrets. Without it the built-in defaults (the author's box) apply; `python3 ~/inference/boxconfig.py` prints what is in effect. A key in the file replaces that default as a whole.
+
+| Key | What |
+|---|---|
+| `engines` | One entry per engine: `name`, `kind` (`llama`, `radiance`, `strata`), `path`, `match` (a string that identifies it in the process list), and either `probe` (program inside `path` plus arguments) with `regex`, or `"cmake": true` to read the version from `CMakeLists.txt` |
+| `model_dirs` | `path`, `label`, `extensions` |
+| `search_roots` | Where `detect` looks (default: home, `/opt`, `/usr/local`) |
+| `port`, `page_port`, `extra_ports` | Port profiles serve on (8081), page port (8090), other ports asked for `/v1/models` |
+| `gpu_pci` | PCI address, or null to autodetect. Re-run the installer after changing it: the power helper is written at install time |
+
+Restart the page after editing: `systemctl --user restart engine-status`.
+
+```bash
+python3 ~/inference/launcher.py detect                  # read-only: prints proposed config, profiles and model moves as JSON
+python3 ~/inference/launcher.py detect --consolidate    # moves stray model files into the model folders
+python3 ~/inference/launcher.py detect --write          # creates the config and profile files that do not exist yet
+```
+
+Before installing, the same from the checkout: `scripts/install.sh --detect`.
+
+- **What it runs:** only files named `llama-server`, `radiance` or `terminal/bin/strata` under the search roots, owned by root or you and not world-writable, with `--version`.
+- **Profiles:** one per compatible engine and model not already covered, with the engine's default settings and marked `generated`. They are untested: check the GPU device, context and slots. A Strata profile is only proposed when an existing Strata config already names the model.
+- **Never overwritten:** an existing config or profile. Nothing is started, stopped or enabled.
+- **Consolidation:** `.gguf`, `.rad` and `.strata` files outside the model folders are moved into `<model folder>/<source folder name>/`, and a symlink stays at the old path. A file a running process has open (as far as your user can see), or whose destination exists, stays put. Hidden folders such as Hugging Face caches are not searched. Across filesystems the file is copied and compared before the original is replaced.
 
 ## Profiles
 
 A profile is a JSON file in `~/inference-profiles/` with the engine, working directory, environment, the exact command (`argv`), health check, port and notes. The active one is named in `~/inference-profiles/active`. From the page (or MCP) you can copy a profile, edit any setting listed in `catalog.py`, undo the last save (last 10 are kept), restart, and switch. Edits are validated before anything is written; a switch that fails rolls back to the previous profile. Free-form commands are never accepted, only profile names and values for listed settings.
 
-Adding an engine: write a profile for it (it must run in the foreground, handle SIGTERM and serve an OpenAI-style API on the profile's port), add a settings list for it in `catalog.py` if you want it editable, and add a line to `ENGINES` so its version shows on the page.
+Adding an engine kind: write a profile for it (it must run in the foreground, handle SIGTERM and serve an OpenAI-style API on the profile's port), add a settings list for it in `catalog.py` if you want it editable, add the kind to `boxconfig.py`, and add an entry to `engines` in the config so its version shows on the page.
 
 ## MCP
 
@@ -97,7 +125,7 @@ Every control call is appended to `~/status-page/mcp-audit.log` with the token n
 ## Known limits
 
 - Power control reads and writes the AMD `hwmon` interface; other GPUs need a different helper.
-- The engine list (`ENGINES`) and model folders (`MODEL_DIRS`) are lists in the source, not a config file, so adapting a box means editing code; the example profiles are specific to the first deployment. Nothing detects engines automatically yet ([issue #1](https://github.com/pclarytx10/inference-control/issues/1) tracks a config file plus detection for an agent to fill in).
+- Detection knows llama.cpp, Radiance and Strata only. It cannot write a new Strata engine config.
 - Only one profile runs at a time, on one GPU, on port 8081.
 
 ## License

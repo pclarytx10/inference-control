@@ -1,0 +1,253 @@
+"""python3 -m unittest discover tests      (standard library only; no GPU, systemd or real engines needed)"""
+import importlib.util, json, os, shutil, sys, tempfile, unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "inference"))
+import boxconfig, consolidate, detect  # noqa: E402
+
+LLAMA = 'echo "version: 12987 (abc)" >&2'
+STRATA = 'echo "strata 0.2.24 (build 2026.12.01)"'
+
+
+class Box(unittest.TestCase):
+    """A fake box in a temporary HOME."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.home = f"{self.tmp}/home"
+        self.models = f"{self.tmp}/models"
+        self.pd = f"{self.home}/inference-profiles"
+        os.makedirs(self.pd)
+        self.old = dict(os.environ)
+        os.environ["HOME"] = self.home
+        os.environ["INFERENCE_CONTROL_CONFIG"] = f"{self.tmp}/config.json"
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old)
+        shutil.rmtree(self.tmp)
+
+    def file(self, path, text="", mode=0o644, size=None):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+            if size:
+                f.truncate(size)
+        os.chmod(path, mode)
+        return path
+
+    def program(self, path, body, mode=0o755):
+        return self.file(path, f"#!/bin/sh\n{body}\n", mode)
+
+    def config(self, **kw):
+        kw.setdefault("search_roots", [self.home])
+        kw.setdefault("model_dirs", [{"path": self.models}])
+        self.file(f"{self.tmp}/config.json", json.dumps(kw))
+
+    def detect(self, write=False):
+        def problems(p):
+            return [f"missing {f}" for f in [p["argv"][0], *p["files"]] if not os.path.exists(f)]
+        return detect.run(self.pd, problems, write=write, min_model=100, min_projector=10)
+
+
+class Config(Box):
+    def test_defaults_without_a_file_and_after_removing_it(self):
+        before = boxconfig.load()
+        self.assertEqual([e["name"] for e in before["engines"]][:2], ["Strata", "Strata (previous)"])
+        self.assertEqual([d["path"] for d in before["model_dirs"]], ["/opt/models/gguf", "/opt/models/rad", "/opt/models/strata"])
+        self.assertEqual((before["port"], before["page_port"]), (8081, 8090))
+        self.config(port=9000)
+        self.assertEqual(boxconfig.load()["port"], 9000)
+        os.remove(boxconfig.path())
+        self.assertEqual(boxconfig.load(), before)
+
+    def test_invalid_files_are_refused(self):
+        for bad in ({"prot": 1}, {"port": "8081"}, {"gpu_pci": "03:00"}, {"model_dirs": [{"path": "rel"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "vllm"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["/bin/sh"], "regex": "(.)"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["bin/x"], "regex": "none"}]}):
+            self.file(boxconfig.path(), json.dumps(bad))
+            with self.assertRaises(boxconfig.ConfigError, msg=bad):
+                boxconfig.load()
+        self.file(boxconfig.path(), "{not json")
+        with self.assertRaises(boxconfig.ConfigError):
+            boxconfig.load()
+
+    def test_server_and_launcher_take_their_lists_from_the_file(self):
+        self.config(engines=[{"name": "mine", "kind": "llama", "path": "$HOME/x", "match": "x"}], port=9001, page_port=9002)
+        self.file(f"{self.models}/m.gguf", size=300 * 1024 * 1024)        # sparse
+        mods = []
+        for name, rel in (("t_server", "status-page/server.py"), ("t_launcher", "inference/launcher.py")):
+            spec = importlib.util.spec_from_file_location(name, os.path.join(REPO, rel))
+            mods.append(importlib.util.module_from_spec(spec))
+            spec.loader.exec_module(mods[-1])
+        server, launcher = mods
+        self.assertEqual(server.engine_versions(), [{"name": "mine", "path": f"{self.home}/x", "version": "?", "installed": False}])
+        self.assertEqual([m["base"] for m in server.model_files()], ["m.gguf"])
+        self.assertEqual(server.PORTS, [9001, 8097])
+        self.assertEqual(launcher.model_files(".gguf"), [f"{self.models}/m.gguf"])
+
+
+class Versions(Box):
+    def test_probe_cmake_and_failures(self):
+        root = f"{self.home}/e"
+        self.program(f"{root}/bin/llama", LLAMA)
+        self.program(f"{root}/bin/strata", STRATA)
+        base = {"name": "e", "path": root, "match": "e"}
+        self.assertEqual(boxconfig.version(dict(base, probe=["bin/llama"], regex=boxconfig.LLAMA_VERSION)), ("12987 (abc)", True))
+        self.assertEqual(boxconfig.version(dict(base, probe=["bin/strata"], regex=boxconfig.STRATA_VERSION)), ("0.2.24 (build 2026.12.01)", True))
+        self.file(f"{root}/CMakeLists.txt", "project(radiance VERSION 2.9.0 LANGUAGES CXX)")
+        self.assertEqual(boxconfig.version(dict(base, cmake=True)), ("2.9.0", True))
+        self.assertEqual(boxconfig.version(dict(base, probe=["bin/none"], regex="(.)")), ("?", False))
+        self.program(f"{root}/bin/slow", "sleep 5")
+        self.assertEqual(boxconfig.version(dict(base, probe=["bin/slow"], regex="(.)"), timeout=0.2), ("?", True))
+
+
+class Models(Box):
+    def test_split_parts_projectors_and_small_files(self):
+        for n in (1, 2, 3):
+            self.file(f"{self.models}/a/big-{n:05d}-of-00003.gguf", size=50)
+        self.file(f"{self.models}/a/mmproj-big.gguf", size=20)
+        self.file(f"{self.models}/a/tiny.gguf", size=5)
+        self.file(f"{self.models}/a/mtp-big.gguf", size=500)
+        self.file(f"{self.models}/b/half-00001-of-00002.gguf", size=500)
+        self.file(f"{self.models}/hf/secret.gguf", size=500)
+        models, projectors = detect.scan_models([{"path": self.models, "extensions": [".gguf"]}], 100, 10)
+        self.assertEqual([(m["name"], len(m["parts"]), m["missing"]) for m in models], [("big", 3, 0), ("half", 1, 1)])
+        self.assertTrue(models[0]["path"].endswith("big-00001-of-00003.gguf"))
+        self.assertEqual(projectors, [f"{self.models}/a/mmproj-big.gguf"])
+
+
+class Detect(Box):
+    def setUp(self):
+        super().setUp()
+        h = self.home
+        self.vk = self.program(f"{h}/llama.cpp-qwen4/build-vulkan/bin/llama-server", LLAMA)
+        self.strata = self.program(f"{h}/Strata-0224/terminal/bin/strata", STRATA)
+        self.rad = self.program(f"{h}/radiance-280/build/bin/radiance", "exit 1")
+        self.file(f"{h}/radiance-280/CMakeLists.txt", "project(radiance VERSION 2.8.0)")
+        os.makedirs(f"{h}/radiance-280/build/radiance_home")
+        self.file(f"{self.models}/q/q.gguf", size=200)
+        self.file(f"{self.models}/q/mmproj-q.gguf", size=20)
+        self.file(f"{self.models}/r.rad", size=200)
+        self.file(f"{self.models}/s.strata", size=200)
+        self.file(f"{self.models}/q/s-Vision-v2.strata", size=200)
+        self.program(f"{h}/Strata-0224/terminal/engine/strata", "exit 1")            # internal binaries: not installs
+        self.program(f"{h}/Strata-backup/engine/strata", "exit 1")
+        self.config()
+
+    def test_engines_reproduce_the_default_entries(self):
+        got = {e["name"]: e for e in self.detect()["config"]["engines"]}
+        self.assertEqual(sorted(got), ["Radiance 2.8", "Strata 0.2.24", "llama.cpp qwen4 (Vulkan)"])
+        os.remove(boxconfig.path())
+        want = {e["name"]: e for e in boxconfig.defaults()["engines"]}
+        for name, default in (("llama.cpp qwen4 (Vulkan)", "llama.cpp qwen4 (Vulkan)"), ("Radiance 2.8", "Radiance 2.8"), ("Strata 0.2.24", "Strata")):
+            d = dict(want[default], name=name, path=boxconfig.ex(want[default]["path"]))
+            self.assertEqual(got[name], d)
+
+    def test_only_trusted_exact_names_inside_the_roots_are_run(self):
+        ran = f"{self.tmp}/ran"
+        bait = f"touch {ran}"
+        self.program(f"{self.home}/x/strata-helper", bait)
+        self.program(f"{self.home}/w/llama-server", bait, mode=0o757)          # world-writable
+        self.program(f"{self.home}/.hidden/llama-server", bait)
+        self.program(f"{self.tmp}/outside/llama-server", bait)
+        os.makedirs(f"{self.home}/l")
+        os.symlink(f"{self.tmp}/outside/llama-server", f"{self.home}/l/llama-server")
+        self.detect()
+        self.assertFalse(os.path.exists(ran))
+
+    def test_proposes_without_writing(self):
+        r = self.detect()
+        self.assertFalse([s for s in r["skipped"] if "Vision" in s["model"]])
+        self.assertEqual(r["written"], [])
+        self.assertEqual(os.listdir(self.pd), [])
+        by_kind = {p["profile"]["kind"]: p for p in r["profiles"].values()}
+        self.assertEqual(sorted(by_kind), ["llama", "radiance"])
+        self.assertEqual([p["problems"] for p in by_kind.values()], [[], []])
+        self.assertIn("--mmproj", by_kind["llama"]["profile"]["argv"])
+        rad = by_kind["radiance"]
+        self.assertTrue(rad["profile"]["strict_port"])
+        self.assertIn(f"model: {self.models}/r.rad", list(rad["create"].values())[0])
+        self.assertIn("Strata config", [s["reason"] for s in r["skipped"] if s["model"].endswith(".strata")][0])
+
+    def test_write_creates_once_and_never_overwrites(self):
+        os.remove(boxconfig.path())
+        os.environ["INFERENCE_CONTROL_CONFIG"] = f"{self.tmp}/new/config.json"
+        self.file(f"{self.tmp}/new/config.json", json.dumps({"search_roots": [self.home], "model_dirs": [{"path": self.models}]}))
+        first = self.detect(write=True)
+        self.assertEqual(first["not_written"], [f"{self.tmp}/new/config.json"])
+        self.assertEqual(len([f for f in first["written"] if f.endswith(".json")]), 2)
+        def read(f):
+            with open(f) as fh:
+                return fh.read()
+        before = {f: read(f) for f in first["written"]}
+        second = self.detect(write=True)
+        self.assertEqual(second["profiles"], {})
+        self.assertEqual(second["written"], [])
+        self.assertEqual({f: read(f) for f in before}, before)
+
+    def test_strata_profile_reuses_an_existing_config(self):
+        cfg = self.file(f"{self.home}/Strata-0224/terminal/strata-s.json", json.dumps({"args": ["--native", f"{self.models}/s.strata"]}))
+        p = [x["profile"] for x in self.detect()["profiles"].values() if x["profile"]["kind"] == "strata"]
+        self.assertEqual(len(p), 1)
+        self.assertIn(cfg, p[0]["argv"])
+
+    def test_existing_profile_covers_its_engine_and_model(self):
+        self.file(f"{self.pd}/mine.json", json.dumps({"argv": ["$HOME/llama.cpp-qwen4/build-vulkan/bin/llama-server", "-m", f"{self.models}/q/q.gguf"]}))
+        r = self.detect()
+        self.assertNotIn("llama", [p["profile"]["kind"] for p in r["profiles"].values()])
+        self.assertIn("profile mine already covers it", [s["reason"] for s in r["skipped"]])
+
+
+class Consolidate(Box):
+    def setUp(self):
+        super().setUp()
+        self.config()
+        os.makedirs(self.models)
+        self.a = self.file(f"{self.home}/dl/qwen/q.gguf", "weights", size=200)
+        self.proj = self.file(f"{self.home}/dl/qwen/mmproj-q.gguf", size=20)
+        self.file(f"{self.home}/dl/qwen/tiny.gguf", size=5)
+        self.file(f"{self.home}/.cache/h.gguf", size=200)
+
+    def test_plain_detect_only_lists_the_moves(self):
+        moves = self.detect()["moves"]
+        self.assertEqual([(m["from"], m["to"], m["blocked"]) for m in moves],
+                         [(self.proj, f"{self.models}/qwen/mmproj-q.gguf", None), (self.a, f"{self.models}/qwen/q.gguf", None)])
+        self.assertFalse(os.path.islink(self.a))
+        self.assertEqual(os.listdir(self.models), [])
+
+    def test_consolidate_moves_links_back_and_profiles_use_the_new_path(self):
+        self.program(f"{self.home}/llama.cpp/build/bin/llama-server", LLAMA)
+        r = detect.run(self.pd, lambda p: [], min_model=100, min_projector=10, move_models=True)
+        new = f"{self.models}/qwen/q.gguf"
+        self.assertEqual(os.readlink(self.a), new)
+        self.assertEqual(os.path.getsize(self.a), 200)
+        self.assertEqual([p["profile"]["argv"][2] for p in r["profiles"].values()], [new])
+        self.assertEqual(detect.run(self.pd, lambda p: [], min_model=100, min_projector=10)["moves"], [])
+
+    def test_open_files_and_existing_names_are_left_alone(self):
+        cfg = boxconfig.load()
+        busy = consolidate.plan(cfg, 100, 10, in_use={self.a})
+        self.assertEqual({m["blocked"] for m in busy}, {"in use by a running process"})
+        consolidate.apply(busy)
+        self.assertFalse(os.path.islink(self.a))
+        self.file(f"{self.models}/qwen/q.gguf", "other")
+        consolidate.apply(consolidate.plan(cfg, 100, 10, in_use=set()))
+        self.assertFalse(os.path.islink(self.a))
+        with open(f"{self.models}/qwen/q.gguf") as f:
+            self.assertEqual(f.read(), "other")
+
+    def test_copy_path_across_filesystems_keeps_the_content(self):
+        dest = f"{self.models}/x/q.gguf"
+        with open(self.a, "rb") as f:
+            before = f.read()
+        consolidate.move(self.a, dest, False)
+        self.assertEqual(os.readlink(self.a), dest)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.listdir(f"{self.models}/x"), ["q.gguf"])
+
+
+if __name__ == "__main__":
+    unittest.main()

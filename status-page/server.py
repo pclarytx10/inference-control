@@ -3,19 +3,27 @@
 thermals, profile switching, power limit.
 Standard library only; runs as an ordinary user (no root). Reads file names/sizes and sysfs; the one thing it can change is the
 GPU power limit, through the root helper /usr/local/sbin/gpu-power-set (sudoers allows only that script with a 3-digit number).
-  python3 server.py [--port 8090]      ->  http://<host>:8090/   (JSON at /api/status)
+  python3 server.py [--port 8090]      ->  http://<host>:8090/   (JSON at /api/status; port from page_port in the config)
+Engines, model folders, ports and GPU come from the config file read by inference/boxconfig.py.
 Deliberately skips /opt/models/hf (holds tokens)."""
-import argparse, getpass, glob, hashlib, hmac, json, os, re, secrets, subprocess, threading, time
+import argparse, getpass, glob, hashlib, hmac, json, os, re, secrets, subprocess, sys, threading, time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from urllib.request import urlopen
 
 HOME = os.path.expanduser("~")
+# ../inference relative to this file: the repo checkout, and ~/inference once installed
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "inference"))
+import boxconfig
+CONFIG = boxconfig.load()
+
+
 def _find_gpu():
-    """The GPU whose power and temperatures are shown: $STATUS_GPU_PCI (e.g. 0000:03:00.0), else the first AMD card with a power cap."""
-    if os.environ.get("STATUS_GPU_PCI"):
-        return "/sys/bus/pci/devices/" + os.environ["STATUS_GPU_PCI"]
+    """The GPU whose power and temperatures are shown: gpu_pci in the config, else $STATUS_GPU_PCI, else the first AMD card with a power cap."""
+    pci = CONFIG["gpu_pci"] or os.environ.get("STATUS_GPU_PCI")
+    if pci:
+        return "/sys/bus/pci/devices/" + pci
     for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
         try:
             if open(d + "/vendor").read().strip() == "0x1002" and glob.glob(d + "/hwmon/hwmon*/power1_cap"):
@@ -28,20 +36,12 @@ def _find_gpu():
 GPU = _find_gpu()
 CPU_HWMON = next((h for h in glob.glob("/sys/class/hwmon/hwmon*") if open(h + "/name").read().strip() == "k10temp"), None)
 
-# name, directory, how to read the version, binary used for "which engine is running"
-ENGINES = [
-    {"name": "Strata", "path": f"{HOME}/Strata-0224", "probe": ["terminal/bin/strata", "--version"], "regex": r"strata ([\d.]+) \(build ([\d.]+)", "match": "Strata-0224", "unit": "inference"},
-    {"name": "Strata (previous)", "path": f"{HOME}/Strata-new", "probe": ["terminal/bin/strata", "--version"], "regex": r"strata ([\d.]+) \(build ([\d.]+)", "match": "Strata-new"},
-    {"name": "llama.cpp qwen4 (Vulkan)", "path": f"{HOME}/llama.cpp-qwen4", "probe": ["build-vulkan/bin/llama-server", "--version"], "regex": r"version: (.+)", "match": "llama.cpp-qwen4/build-vulkan"},
-    {"name": "llama.cpp qwen4 (HIP)", "path": f"{HOME}/llama.cpp-qwen4", "probe": ["build-hip/bin/llama-server", "--version"], "regex": r"version: (.+)", "match": "llama.cpp-qwen4/build-hip"},
-    {"name": "Radiance 2.8", "path": f"{HOME}/radiance-280", "cmake": True, "match": "radiance-280/build"},
-    {"name": "Radiance 2.9", "path": f"{HOME}/radiance-290", "cmake": True, "match": "radiance-290/build"},
-]
+# name, directory, how to read the version, and the string that identifies it in the process list
+ENGINES = [dict(e, path=boxconfig.ex(e["path"])) for e in CONFIG["engines"]]
 UNITS = ["inference", "gpu-power-limit"]
-MODEL_DIRS = [("/opt/models/gguf", "llama.cpp"), ("/opt/models/rad", "Radiance"),
-              ("/opt/models/strata", "Strata / llama.cpp")]
-MODEL_EXT = (".gguf", ".rad", ".strata", ".safetensors")
-PORTS = [8081, 8097]  # inference ports worth asking for /v1/models
+MODEL_DIRS = [(boxconfig.ex(d["path"]), d["label"], tuple(d["extensions"])) for d in CONFIG["model_dirs"]]
+PORT = CONFIG["port"]
+PORTS = [PORT] + [p for p in CONFIG["extra_ports"] if p != PORT]  # inference ports worth asking for /v1/models
 
 _cache = {"engines": None, "t": 0, "models": None, "mt": 0}
 _hist = deque(maxlen=600)  # one sample / second -> last 10 min (sent to the page in 4 s buckets)
@@ -76,17 +76,7 @@ def engine_versions():
         return _cache["engines"]
     out = []
     for e in ENGINES:
-        ver, ok = "?", os.path.isdir(e["path"])
-        if ok and e.get("cmake"):
-            m = re.search(r"project\(\w+ VERSION ([\d.]+)", rd(e["path"] + "/CMakeLists.txt", ""))
-            ver = m.group(1) if m else "?"
-        elif ok and e.get("probe"):
-            exe = os.path.join(e["path"], e["probe"][0])
-            if os.path.exists(exe):
-                m = re.search(e["regex"], run([exe] + e["probe"][1:]))
-                ver = (m.group(1) + (f" (build {m.group(2)})" if m.lastindex == 2 else "")).strip() if m else "?"
-            else:
-                ok = False
+        ver, ok = boxconfig.version(e)
         out.append({"name": e["name"], "path": e["path"], "version": ver, "installed": ok})
     _cache["engines"], _cache["t"] = out, time.time()
     return out
@@ -96,11 +86,11 @@ def model_files():
     if _cache["models"] and time.time() - _cache["mt"] < 120:
         return _cache["models"]
     out = []
-    for base, family in MODEL_DIRS:
+    for base, family, extensions in MODEL_DIRS:
         for root, dirs, files in os.walk(base):
             dirs[:] = [d for d in dirs if not d.startswith(".")]
             for f in files:
-                if f.lower().endswith(MODEL_EXT):
+                if f.lower().endswith(extensions):
                     p = os.path.join(root, f)
                     try:
                         sz = os.path.getsize(p)
@@ -617,7 +607,7 @@ def mcp_handle(msg, tname, scope):
     if method == "initialize":
         return ok({"protocolVersion": params.get("protocolVersion", "2025-03-26"), "capabilities": {"tools": {}},
                    "serverInfo": {"name": os.uname().nodename, "version": "1.0"},
-                   "instructions": "Manage the inference box: GPU power limit, engines, models and profiles. Profiles are saved launch configs; exactly one is active and serves on port 8081. Switching takes the serving model offline for 1 to 2 minutes. Prefer get_status first."})
+                   "instructions": "Manage the inference box: GPU power limit, engines, models and profiles. Profiles are saved launch configs; exactly one is active and serves on port " + str(PORT) + ". Switching takes the serving model offline for 1 to 2 minutes. Prefer get_status first."})
     if method == "ping":
         return ok({})
     if method == "tools/list":
@@ -773,7 +763,7 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--port", type=int, default=CONFIG["page_port"])
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--set-password", action="store_true", help="choose the login username and password (typed on the box, never passed as an argument)")
     ap.add_argument("--make-token", metavar="NAME", help="create an access token for the MCP endpoint (shown once)")

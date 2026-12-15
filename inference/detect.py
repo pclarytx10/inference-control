@@ -1,0 +1,300 @@
+"""Propose a config and profiles for this box (`launcher.py detect`). Read-only unless write=True (create the missing files) or
+move_models=True (see consolidate.py); never starts, stops or enables anything, and never overwrites a file. The only programs run are engine binaries with these exact names, found under the configured
+search roots, owned by root or the current user and not world-writable, with --version and a short timeout."""
+import glob, json, os, re, stat
+import boxconfig, consolidate
+
+BINARIES = {"llama-server": "llama", "radiance": "radiance", "strata": "strata"}
+SKIP_DIRS = {"node_modules", "site-packages", "venv", "__pycache__", "models"}
+MAX_DEPTH = 5
+MIN_MODEL = 200 * 1024 * 1024          # smaller files are helpers, not models
+MIN_PROJECTOR = 1024 * 1024
+SPLIT = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+EXT_KIND = {".gguf": "llama", ".rad": "radiance", ".strata": "strata"}
+BACKENDS = (("vulkan", "Vulkan"), ("hip", "HIP"), ("rocm", "HIP"), ("cuda", "CUDA"))
+
+
+def under(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def trusted(p):
+    try:
+        s = os.stat(p)
+    except OSError:
+        return False
+    return stat.S_ISREG(s.st_mode) and os.access(p, os.X_OK) and s.st_uid in (0, os.getuid()) and not s.st_mode & stat.S_IWOTH
+
+
+def under_terminal(p):
+    return p.endswith(os.sep + os.path.join("terminal", "bin", "strata"))
+
+
+def find_binaries(roots, skip=()):
+    """[(path, kind)] for engine binaries under the roots. A link that leads outside every root is ignored."""
+    roots = [boxconfig.ex(r) for r in roots]
+    real_roots = [os.path.realpath(r) for r in roots]
+    skip = [os.path.realpath(boxconfig.ex(s)) for s in skip]
+    found, seen = [], set()
+    for root in roots:
+        for d, dirs, files in os.walk(root):
+            depth = len(os.path.relpath(d, root).split(os.sep)) if d != root else 0
+            dirs[:] = sorted(x for x in dirs if depth < MAX_DEPTH and not x.startswith(".") and x not in SKIP_DIRS
+                             and os.path.realpath(os.path.join(d, x)) not in skip)
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                real = os.path.realpath(p)
+                if f == "strata" and not under_terminal(p):       # Strata's own native engines and build outputs, not an install
+                    continue
+                if f in BINARIES and real not in seen and any(under(real, r) for r in real_roots) and trusted(real):
+                    seen.add(real)
+                    found.append((p, BINARIES[f]))
+    return found
+
+
+def llama_backend(binary, build):
+    near = [os.path.basename(x).lower() for x in glob.glob(os.path.join(glob.escape(os.path.dirname(binary)), "*ggml-*"))]
+    for text in (near, [build.lower()]):
+        for key, label in BACKENDS:
+            if any(key in t for t in text):
+                return label
+    return None
+
+
+def engine_entry(binary, kind):
+    bindir = os.path.dirname(binary)
+    top = os.path.dirname(bindir) if os.path.basename(bindir) == "bin" else bindir
+    build, root = "", top
+    if kind == "strata":                                    # always <root>/terminal/bin/strata
+        root = os.path.dirname(top)
+    elif os.path.basename(top).startswith("build"):
+        build, root = os.path.basename(top), os.path.dirname(top)
+    folder = os.path.basename(root)
+    e = {"kind": kind, "path": root, "match": binary}
+    if kind == "llama":
+        e.update(probe=[os.path.relpath(binary, root), "--version"], regex=boxconfig.LLAMA_VERSION)
+    elif kind == "strata":
+        e.update(probe=[os.path.relpath(binary, root), "--version"], regex=boxconfig.STRATA_VERSION, match=folder)
+    else:
+        e.update(cmake=True)
+        if boxconfig.version(dict(e, name="", match=""))[0] == "?":      # an installed copy, without its source tree
+            del e["cmake"]
+            e.update(probe=[os.path.relpath(binary, root), "--version"], regex=r"(\d+\.\d+[\d.]*)")
+    if build:
+        e["match"] = f"{folder}/{build}"
+    ver = boxconfig.version(e)[0]
+    if kind == "llama":
+        variant = folder[len("llama.cpp-"):] if folder.startswith("llama.cpp-") else ""
+        backend = llama_backend(binary, build)
+        e["name"] = " ".join(filter(None, ["llama.cpp", variant, backend and f"({backend})"]))
+    else:
+        label = "Radiance" if kind == "radiance" else "Strata"
+        e["name"] = label if ver == "?" else f"{label} {'.'.join(ver.split()[0].split('.')[:2 if kind == 'radiance' else 3])}"
+    return e, ver
+
+
+def detect_engines(cfg):
+    out, names = [], set()
+    for binary, kind in find_binaries(cfg["search_roots"], [d["path"] for d in cfg["model_dirs"]]):
+        e, ver = engine_entry(binary, kind)
+        if e["name"] in names:
+            e["name"] += f" [{os.path.relpath(os.path.dirname(binary), os.path.dirname(e['path']))}]"
+        names.add(e["name"])
+        out.append({"entry": e, "binary": binary, "version": ver})
+    return out
+
+
+def scan_models(model_dirs, min_model=MIN_MODEL, min_projector=MIN_PROJECTOR):
+    """(models, projectors). Split GGUF parts are one model, named by its first part; `missing` counts absent parts."""
+    groups, projectors, seen = {}, [], set()
+    for md in model_dirs:
+        for root, dirs, files in os.walk(boxconfig.ex(md["path"])):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "hf")    # hf holds tokens
+            for f in sorted(files):
+                ext = os.path.splitext(f)[1].lower()
+                p = os.path.join(root, f)
+                if ext not in EXT_KIND or ext not in md["extensions"] or os.path.realpath(p) in seen:
+                    continue
+                seen.add(os.path.realpath(p))
+                try:
+                    size = os.path.getsize(p)
+                except OSError:
+                    continue
+                if "mmproj" in f.lower() or (ext == ".strata" and "vision" in f.lower()):     # vision parts, not models
+                    if size >= min_projector:
+                        projectors.append(p)
+                    continue
+                if f.lower().startswith(("mtp-", "draft-")):      # draft models run beside a model, never alone
+                    continue
+                m = SPLIT.match(f)
+                key = (root, m.group(1), int(m.group(3))) if m else (root, f, 1)
+                g = groups.setdefault(key, {"parts": [], "size": 0, "kind": EXT_KIND[ext],
+                                            "name": m.group(1) if m else os.path.splitext(f)[0]})
+                g["parts"].append(p)
+                g["size"] += size
+    models = [{"name": g["name"], "kind": g["kind"], "path": g["parts"][0], "parts": g["parts"], "missing": key[2] - len(g["parts"])}
+              for key, g in sorted(groups.items()) if g["size"] >= min_model]
+    return models, projectors
+
+
+def slug(*parts):
+    s = "-".join(re.sub(r"[^a-z0-9._-]+", "-", p.lower()).strip("-._") for p in parts if p)
+    return s[:56].strip("-._") or "profile"
+
+
+def strata_config(root, model):
+    """An existing Strata config that already names this model. Its format belongs to Strata, so none is invented here."""
+    for f in sorted(glob.glob(os.path.join(glob.escape(root), "terminal", "strata*.json"))):
+        try:
+            with open(f) as fh:
+                args = json.load(fh).get("args", [])
+            if any(os.path.basename(str(a)) == os.path.basename(model) for a in args):
+                return f
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+    return None
+
+
+def build_profile(name, eng, model, projectors, port, pd):
+    """(profile, {path: content} to create beside it) or (None, reason)."""
+    e, binary, kind = eng["entry"], eng["binary"], eng["entry"]["kind"]
+    engine = {"llama": "llama.cpp", "radiance": "Radiance", "strata": "Strata"}[kind]
+    if eng["version"] != "?":
+        engine += f" {eng['version']}"
+    if kind == "llama":
+        backend = re.search(r"\((\w+)\)", e["name"])
+        engine += f" ({backend.group(1)})" if backend else ""
+    p = {"title": f"{model['name']} ({e['name']})", "engine": engine, "model": os.path.basename(model["path"]), "kind": kind, "port": port,
+         "health": "/health" if kind == "llama" else "/v1/models", "ready_timeout_s": 900 if kind == "strata" else 600,
+         "cwd": e["path"], "env": {}, "files": list(model["parts"]), "generated": True,
+         "notes": "Generated by detect with the engine's default settings; not tested. Check the GPU device, context and slots."}
+    create = {}
+    if kind == "llama":
+        p["argv"] = [binary, "-m", model["path"], "--host", "0.0.0.0", "--port", str(port), "--alias", model["name"]]
+        near = [x for x in projectors if x.endswith(".gguf") and os.path.dirname(x) == os.path.dirname(model["path"])]
+        if len(near) == 1:
+            p["argv"] += ["--mmproj", near[0]]
+            p["files"] += near
+        elif near:
+            p["notes"] += f" {len(near)} multimodal projectors in the model folder; none chosen."
+    elif kind == "radiance":
+        cfg = f"{pd}/radiance/{name}.yaml"
+        create[cfg] = ("server:\n  host: 0.0.0.0\n"
+                       f"  port: {port}\n"
+                       "models:\n"
+                       f"  {json.dumps(model['name'])}:\n"
+                       f"    model: {model['path']}\n")
+        p["argv"] = [binary, "--config", cfg]
+        p["files"].append(cfg)
+        home = os.path.join(os.path.dirname(os.path.dirname(binary)), "radiance_home")
+        if not os.path.isdir(home):
+            home = os.path.join(e["path"], "share", "radiance")
+        if os.path.isdir(home):
+            p["env"]["RADIANCE_HOME"] = home
+        p["strict_port"] = True
+    else:
+        cfg = strata_config(e["path"], model["path"])
+        if not cfg:
+            return None, "no Strata config names this model; create one, then write the profile by hand"
+        term = os.path.join(e["path"], "terminal")
+        p["cwd"] = term
+        p["argv"] = [f"{term}/.venv/bin/python", f"{term}/serve/server.py", "--engine", "strata", "--config", cfg, "--port", str(port)]
+        p["files"].append(cfg)
+    return p, create
+
+
+def covered(profiles, eng, model):
+    """Name of an existing profile that already runs this engine on this model."""
+    def real(s):
+        return os.path.realpath(boxconfig.ex(s))
+    target, term = real(eng["binary"]), real(os.path.join(eng["entry"]["path"], "terminal")) + "/"
+    for name, p in profiles.items():
+        argv = [boxconfig.ex(a) for a in p.get("argv", [])]
+        if not argv:
+            continue
+        same_engine = real(argv[0]) == target
+        if eng["entry"]["kind"] == "strata":
+            same_engine = any(real(a).startswith(term) for a in argv[1:])
+        if same_engine and real(model["path"]) in {real(f) for f in p.get("files", []) + argv}:
+            return name
+    return None
+
+
+def existing_profiles(pd):
+    out = {}
+    for f in sorted(glob.glob(os.path.join(glob.escape(pd), "*.json"))):
+        name = os.path.basename(f)[:-5]
+        if name == "state":
+            continue
+        try:
+            with open(f) as fh:
+                out[name] = json.load(fh)
+        except (OSError, ValueError):
+            out[name] = {}
+    return out
+
+
+def create_file(dest, content):
+    """Write a new file; an existing one is left alone (returns False)."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    try:
+        with open(dest, "x") as f:
+            f.write(content)
+    except FileExistsError:
+        return False
+    return True
+
+
+def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJECTOR, move_models=False):
+    cfg = boxconfig.load()
+    moves = consolidate.plan(cfg, min_model, min_projector)
+    if move_models:                                     # first, so the profiles below name the new paths
+        consolidate.apply(moves)
+    engines = detect_engines(cfg)
+    models, projectors = scan_models(cfg["model_dirs"], min_model, min_projector)
+    have = existing_profiles(pd)
+    proposed, skipped, taken = {}, [], set(have)
+    for model in models:
+        if model["missing"]:
+            skipped.append({"model": model["path"], "reason": f"{model['missing']} split part(s) missing"})
+            continue
+        for eng in engines:
+            if eng["entry"]["kind"] != model["kind"]:
+                continue
+            old = covered(have, eng, model)
+            if old:
+                skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": f"profile {old} already covers it"})
+                continue
+            base = slug(model["name"], os.path.basename(eng["entry"]["match"]) if model["kind"] == "llama" else model["kind"])
+            name, n = base, 2
+            while name in taken or os.path.exists(f"{pd}/radiance/{name}.yaml"):
+                name, n = f"{base}-{n}", n + 1
+            p, extra = build_profile(name, eng, model, projectors, cfg["port"], pd)
+            if p is None:
+                skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": extra})
+                continue
+            taken.add(name)
+            bad = problems(dict(p, files=[f for f in p["files"] if f not in extra]))    # as `check`, minus files not written yet
+            proposed[name] = {"profile": p, "create": extra, "problems": bad}
+
+    new_cfg = {k: cfg[k] for k in ("model_dirs", "search_roots", "port", "extra_ports", "page_port", "gpu_pci")}
+    new_cfg = dict(engines=[dict(name=e["entry"]["name"], **{k: v for k, v in e["entry"].items() if k != "name"}) for e in engines], **new_cfg)
+    result = {"config_path": boxconfig.path(), "config": new_cfg, "moves": moves, "profiles": proposed, "skipped": skipped, "written": [], "not_written": []}
+    if not write:
+        return result
+
+    def put(dest, content):
+        result["written" if create_file(dest, content) else "not_written"].append(dest)
+
+    if engines:
+        put(boxconfig.path(), json.dumps(new_cfg, indent=1) + "\n")
+    else:
+        result["not_written"].append(boxconfig.path())      # an empty engine list would only hide the defaults
+    for name, item in proposed.items():
+        if item["problems"]:
+            result["not_written"].append(f"{pd}/{name}.json")
+            continue
+        for dest, content in item["create"].items():
+            put(dest, content)
+        put(f"{pd}/{name}.json", json.dumps(item["profile"], indent=1) + "\n")
+    return result
