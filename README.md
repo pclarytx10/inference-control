@@ -80,6 +80,10 @@ claude mcp add --transport http mybox https://<box>/mcp --header "Authorization:
 
 Every control call is appended to `~/status-page/mcp-audit.log` with the token name, arguments and result.
 
+## Deploying with an agent
+
+[AGENTS.md](AGENTS.md) is the procedure for an AI agent that installs this on a box: what to find out first, the install and verification steps, the failure modes, and the points where it must stop and ask a human (sudo, passwords, tokens, anything that takes a serving model offline).
+
 ## Security notes
 
 - The page and MCP endpoint can take your serving model offline and change the GPU power limit. Treat the login and tokens as credentials.
