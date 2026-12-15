@@ -35,9 +35,12 @@ What that means for the design:
 | `inference/inference.service` | The one systemd unit that runs the active profile |
 | `gpu-power/` | Root helper and boot unit for the GPU power limit (AMD, via the `power1_cap` hwmon file) |
 | `scripts/install.sh` | Installer |
+| `AGENTS.md` | Procedure and hard stops for an AI agent that deploys or operates this on a box (`CLAUDE.md` points to it) |
 | `docs/first-deployment.md` | The operating log of the first deployment: benchmark results, tests, what was removed |
 
 ## Install
+
+Installing with an AI agent? Give it [AGENTS.md](AGENTS.md); it covers the interview, install order, verification and where it must stop and ask you.
 
 Needs Linux with systemd, Python 3, and an AMD GPU if you want the power control. Run on the box, from the repo root:
 
