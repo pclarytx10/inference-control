@@ -49,15 +49,26 @@ systemctl cat inference.service | grep -E "^(User|ExecStart)"      # correct use
 sudo -n -l | grep -E "inference|gpu-power-set"                      # as the user: the two rules are visible
 ```
 
-## 3. Profiles for this box
+## 3. Config and profiles for this box
 
-The shipped profiles are the author's. For each engine/model on this box write or edit a profile in `~/inference-profiles/` (copy the closest example):
+Do not edit the source to adapt a box. Start with detection, which changes nothing:
+
+```bash
+python3 ~/inference/launcher.py detect > /tmp/detect.json
+```
+
+Show the human the engines, the proposed profiles, what was skipped and why, and every entry in `moves`.
+
+- **[ASK] Consolidate models** (`detect --consolidate`): moves the listed files into the model folders and leaves a symlink at each old path. List the files and sizes and get a yes. Do not move a file the human wants left alone; if there is one, move the others by hand.
+- **[ASK] Write** (`detect --write`): creates the config (`~/.config/inference-control/config.json`) and every proposed profile that passes its checks. To keep only some, write just the config and the wanted profiles from the JSON. Existing files are never overwritten.
+
+Generated profiles carry engine defaults only and are untested. The shipped profiles are the author's: any that `launcher.py check` fails on this box can be deleted with the human's agreement, and `~/inference-profiles/active` must name one that works. To write or adjust a profile by hand (copy the closest one):
 
 - Required fields: `title`, `engine`, `model`, `port` (use 8081), `health`, `ready_timeout_s`, `cwd`, `env`, `argv` (the exact command, with `--host 0.0.0.0 --port 8081` or the engine's equivalent), `kind` (`llama`, `radiance` or `strata`, so the editor knows which settings exist), `notes`. Copy an example profile to see the remaining optional fields (`files`, `strict_port`).
 - The engine must run in the foreground, exit on SIGTERM, and serve an OpenAI-style API on the profile's port.
-- Use `$HOME` in paths. Model paths must be files under the model folders listed in `MODEL_DIRS` (in `inference/launcher.py` and `status-page/server.py`); add a folder to both lists if needed.
+- Use `$HOME` in paths. Model paths must be files under the model folders in `model_dirs` in the config.
 - Radiance: set `"strict_port": true` and put the config in `~/inference-profiles/radiance/NAME.yaml`. It cannot bind a port that a stopped server's sockets still hold, and the launcher waits for the port to free up.
-- A new engine kind: add a settings list to `inference/catalog.py` (types and limits, checked against the engine's own `--help`), add it to `KINDS`, and add a line to `ENGINES` in `status-page/server.py` so its version shows.
+- A new engine kind: add a settings list to `inference/catalog.py` (types and limits, checked against the engine's own `--help`), add it to `KINDS` there and in `inference/boxconfig.py`, and add an entry to `engines` in the config so its version shows.
 
 Then validate. This starts nothing:
 

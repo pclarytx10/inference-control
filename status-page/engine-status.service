@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Environment=STATUS_GPU_PCI=@GPU_PCI@
-ExecStart=/usr/bin/python3 %h/status-page/server.py --port 8090
+ExecStart=/usr/bin/python3 %h/status-page/server.py
 Restart=on-failure
 RestartSec=5
 
