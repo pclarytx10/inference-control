@@ -458,7 +458,7 @@ function renderProfiles(inf,models){
   row(T,[el('span',(p.title||p.name)+(p.copy?'  (copy of '+p.copy_of+')':''),on?'v':''),p.engine,p.model,p.port,st,b,acts])})}
 async function load(){
  let s;try{const r=await fetch('api/status');if(r.status===401){location='login';return}s=await r.json()}catch(e){$('sub').textContent='cannot reach server';return}
- $('host').textContent=s.host;$('sub').textContent='updated '+s.time+' · read-only · refreshes every 5 s';
+ $('host').textContent=s.host;$('sub').textContent='updated '+s.time+' · refreshes every 5 s';
  const r=$('run');r.replaceChildren();row(r,['Engine','Port','Model served','Context','Up'],1);
  if(!s.running.length)row(r,['nothing running']);
  s.running.forEach(p=>{const m=s.served.filter(x=>x.port===p.port);row(r,[p.engine,p.port,m.map(x=>x.id).join(', ')||'—',m.map(x=>x.context).filter(Boolean).join(', ')||'—',fmtUp(p.uptime_s)])});

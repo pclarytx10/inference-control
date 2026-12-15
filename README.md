@@ -2,11 +2,11 @@
 
 Per-server control for a GPU inference box: one service that runs whichever engine **profile** is active, a web page to see and change what is running, GPU power-limit control, and an **MCP endpoint** so an agent can do the same with typed, validated tools instead of a shell.
 
-Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; expect to adapt the engine list, profiles and paths to your own machines.
+Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the engine list, model folders and example profiles are the author's and have to be adapted to each machine. The installer does not generate them: an AI agent following [AGENTS.md](AGENTS.md) does that adaptation by inspecting the box, writing the profiles, and editing the engine and model-folder lists (which are in the source), asking a human before anything privileged. Without an agent, edit them by hand.
 
 ![The status page: profiles, GPU graphs, tiles and the power-limit control](docs/images/status-page.png)
 
-*The status page. This capture was taken right after a restart that hit systemd's start limit (since fixed), so it shows "nothing running" and a failed state.*
+*The status page under load: a 64K-token prompt running through the active profile at a 250 W power limit. The graphs cover the last 10 minutes, idle on the left and repeated requests on the right.*
 
 ## Where this fits
 
@@ -97,7 +97,7 @@ Every control call is appended to `~/status-page/mcp-audit.log` with the token n
 ## Known limits
 
 - Power control reads and writes the AMD `hwmon` interface; other GPUs need a different helper.
-- The engine list, model folders and the example profiles are specific to the first deployment.
+- The engine list (`ENGINES`) and model folders (`MODEL_DIRS`) are lists in the source, not a config file, so adapting a box means editing code; the example profiles are specific to the first deployment. Nothing detects engines automatically yet ([issue #1](https://github.com/pclarytx10/inference-control/issues/1) tracks a config file plus detection for an agent to fill in).
 - Only one profile runs at a time, on one GPU, on port 8081.
 
 ## License
