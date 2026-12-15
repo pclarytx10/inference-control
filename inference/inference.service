@@ -1,0 +1,26 @@
+# One service for whichever engine the active profile names (~/inference-profiles/active). Profiles: ~/inference-profiles/*.json.
+# Not enabled by default. If another service uses the same GPU, add Conflicts=/After= lines for it here so the GPU is never shared.
+[Unit]
+Description=Inference engine (active profile)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+SupplementaryGroups=render video
+WorkingDirectory=@HOME@
+ExecStart=/usr/bin/python3 @HOME@/inference/launcher.py run
+LimitMEMLOCK=infinity
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=900
+KillSignal=SIGTERM
+TimeoutStopSec=60
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

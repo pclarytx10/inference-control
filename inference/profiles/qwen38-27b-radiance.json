@@ -1,0 +1,24 @@
+{
+ "title": "Qwen 3.8 27B IQ6R-V4",
+ "engine": "Radiance 2.9.0",
+ "model": "qwen3.8-27b-iq6r-v4.rad",
+ "port": 8081,
+ "health": "/v1/models",
+ "ready_timeout_s": 600,
+ "cwd": "$HOME/radiance-290",
+ "env": {
+  "HIP_VISIBLE_DEVICES": "0",
+  "RADIANCE_HOME": "$HOME/radiance-290/build/radiance_home"
+ },
+ "argv": [
+  "$HOME/radiance-290/build/bin/radiance",
+  "--config",
+  "$HOME/inference-profiles/radiance/qwen38-27b-iq6r.yaml"
+ ],
+ "files": [
+  "/opt/models/rad/qwen3.8-27b-iq6r-v4.rad"
+ ],
+ "notes": "2026-12-13 benchmark settings: 4 slots, 131072 context, i8 KV, bundled DFlash2.",
+ "strict_port": true,
+ "kind": "radiance"
+}

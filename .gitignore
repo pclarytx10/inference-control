@@ -1,0 +1,11 @@
+# never commit credentials or runtime state
+auth.json
+tokens.json
+*.log
+mcp-audit.log
+inference-profiles/active
+inference-profiles/state.json
+inference-profiles/.backup/
+__pycache__/
+.DS_Store
+.claude/

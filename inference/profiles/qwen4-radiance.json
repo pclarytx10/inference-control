@@ -1,0 +1,24 @@
+{
+ "title": "Qwen 4 35B-A3B IQ4R-V4",
+ "engine": "Radiance 2.8.0",
+ "model": "qwen4-35b-a3b-iq4r-v4.rad",
+ "port": 8081,
+ "health": "/v1/models",
+ "ready_timeout_s": 600,
+ "cwd": "$HOME/radiance-280",
+ "env": {
+  "HIP_VISIBLE_DEVICES": "0",
+  "RADIANCE_HOME": "$HOME/radiance-280/build/radiance_home"
+ },
+ "argv": [
+  "$HOME/radiance-280/build/bin/radiance",
+  "--config",
+  "$HOME/inference-profiles/radiance/qwen4-iq4r.yaml"
+ ],
+ "files": [
+  "/opt/models/rad/davetha/qwen4-35b-a3b-iq4r-v4.rad"
+ ],
+ "notes": "2026-12-09 settings: 8 slots x 128K, i8 KV, MTP 2, n-gram in RAM; all experts fit in VRAM. (The IQ8R build needs host-RAM expert offload, so IQ4R is the one-card profile.)",
+ "strict_port": true,
+ "kind": "radiance"
+}

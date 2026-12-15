@@ -1,0 +1,14 @@
+#!/bin/bash
+# Root helper: set the GPU power limit (W) and remember it for the next boot. Called by the status page via sudo.
+# Usage: gpu-power-set <watts>      accepts only whole numbers inside the card's own min..max range.
+set -e
+W="$1"; [ $# -eq 1 ] && [[ "$W" =~ ^[0-9]{3}$ ]] || { echo "usage: gpu-power-set <watts>"; exit 2; }
+H=$(echo /sys/bus/pci/devices/@GPU_PCI@/hwmon/hwmon*)
+[ -e "$H/power1_cap" ] || { echo "GPU power control not found"; exit 1; }
+MIN=$(( $(cat $H/power1_cap_min) / 1000000 )); MAX=$(( $(cat $H/power1_cap_max) / 1000000 ))
+{ [ "$W" -ge "$MIN" ] && [ "$W" -le "$MAX" ]; } || { echo "$W W is outside this card's $MIN-$MAX W range"; exit 2; }
+echo $((W * 1000000)) > "$H/power1_cap"
+[ "$(cat $H/power1_cap)" = $((W * 1000000)) ] || { echo "card did not accept $W W"; exit 1; }
+echo "$W" > /etc/gpu-power-limit.conf
+logger -t gpu-power-set "power limit set to $W W (via status page, requested by ${SUDO_USER:-root})"
+echo "ok $W"

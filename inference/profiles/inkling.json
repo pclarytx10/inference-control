@@ -1,0 +1,26 @@
+{
+ "title": "Inkling 2 Mini SQ-20",
+ "engine": "Strata 0.2.24",
+ "model": "inkling-2-mini-sq-20 (+ vision)",
+ "port": 8081,
+ "health": "/v1/models",
+ "ready_timeout_s": 900,
+ "cwd": "$HOME/Strata-0224/terminal",
+ "env": {},
+ "argv": [
+  "$HOME/Strata-0224/terminal/.venv/bin/python",
+  "$HOME/Strata-0224/terminal/serve/server.py",
+  "--engine",
+  "strata",
+  "--config",
+  "$HOME/Strata-0224/terminal/strata-inkling.json",
+  "--port",
+  "8081"
+ ],
+ "files": [
+  "$HOME/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata",
+  "$HOME/Strata-0224/terminal/strata-inkling.json"
+ ],
+ "notes": "Same as the old strata@inkling service: 8 slots, 131072 context, fast kernels (set in strata-inkling.json).",
+ "kind": "strata"
+}

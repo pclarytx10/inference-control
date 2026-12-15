@@ -1,0 +1,14 @@
+# GPU at PCI @GPU_PCI@: apply the saved power limit at boot (/etc/gpu-power-limit.conf, watts; 250 if missing).
+# Changed from the status page via /usr/local/sbin/gpu-power-set. Stock is 300 W, minimum 210 W.
+[Unit]
+Description=GPU power limit (from /etc/gpu-power-limit.conf)
+Before=inference.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'W=$$(cat /etc/gpu-power-limit.conf 2>/dev/null || echo 250); for i in $$(seq 60); do for f in /sys/bus/pci/devices/@GPU_PCI@/hwmon/hwmon*/power1_cap; do [ -e "$$f" ] && { echo $$((W*1000000)) > "$$f" && [ "$$(cat "$$f")" = $$((W*1000000)) ]; exit; }; done; sleep 1; done; exit 1'
+ExecStop=/bin/sh -c 'for f in /sys/bus/pci/devices/@GPU_PCI@/hwmon/hwmon*/power1_cap; do cat "$${f}_default" > "$$f"; done'
+
+[Install]
+WantedBy=multi-user.target

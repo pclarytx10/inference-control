@@ -1,0 +1,12 @@
+[Unit]
+Description=Engine, model and GPU status page with controls and MCP (port 8090)
+After=network-online.target
+
+[Service]
+Environment=STATUS_GPU_PCI=@GPU_PCI@
+ExecStart=/usr/bin/python3 %h/status-page/server.py --port 8090
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
