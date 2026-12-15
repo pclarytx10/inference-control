@@ -48,6 +48,8 @@ python3 ~/status-page/server.py --set-password
 
 The installer copies files to the invoking user's home, installs the units, a root helper for the power limit, and two narrow sudoers rules (set power in whole watts inside the card's own range; start/stop/restart/reset-failed of `inference.service`). It never overwrites existing profiles and does not enable `inference.service`: edit `~/inference-profiles/*.json` for your engines and models first, run `python3 ~/inference/launcher.py check`, then `sudo systemctl enable --now inference`.
 
+To update a box later: `git pull`, then `sudo scripts/install.sh` again, then `systemctl --user restart engine-status` to load the new page code. The installer rewrites code, units and sudoers rules from the repo but leaves your profiles, login, tokens and the running model alone; `inference.service` keeps running until you restart or switch it.
+
 Engine locations and model folders are listed near the top of `status-page/server.py` (`ENGINES`, `MODEL_DIRS`) and in `inference/launcher.py` (`MODEL_DIRS`). Model files are expected under `/opt/models`.
 
 ## Profiles
