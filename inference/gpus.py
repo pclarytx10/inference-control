@@ -163,7 +163,7 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a[:1] == ["limits"]:
         for g in read(a[1:] or wanted(boxconfig.load())):
-            print(g["pci"], "-" if g["cap_w"] is None else int(g["cap_w"]))
+            print(g["pci"], *("-" if g[k] is None else int(g[k]) for k in ("cap_w", "cap_min_w", "cap_max_w")))
         sys.exit(0)
     if a != ["list"]:
         sys.exit(__doc__)

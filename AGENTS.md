@@ -29,7 +29,7 @@ Collect these facts, run only inspection commands, and report them to the human 
 | How the router reaches the box | host/port the router (e.g. LiteLLM) uses; profiles all serve on one port (8081) so this stays stable |
 | Existing sudoers or services that will conflict | `ls /etc/sudoers.d /etc/systemd/system` |
 
-If the box already runs a production model, **stop and ask** how it should be handled: keep it as the first profile, or replace it. Do not choose.
+If the box already runs a production model, **stop and ask** how it should be handled: keep it as the first profile, or replace it. Do not choose. `detect` (section 3) makes a profile from each engine service, so keeping it needs no hand-written profile.
 
 ## 2. Install [ASK]
 
@@ -39,7 +39,7 @@ git clone <repo-url> ~/inference-control && cd ~/inference-control
 sudo scripts/install.sh            # no --enable yet
 ```
 
-`install.sh` detects every GPU, installs for the invoking user, writes the units, the power helper and two narrow sudoers rules, copies the example profiles only if absent, and starts nothing. Use `--user NAME` if the user is wrong, and `--gpu-pci ADDR` (one card) or `gpus` in the config (several) if the cards are wrong. `python3 inference/gpus.py list` shows what would be picked. After an update, restart the page: `systemctl --user restart engine-status`. Re-running is safe: it never overwrites profiles, the login, tokens or a running model.
+`install.sh` detects every GPU, installs for the invoking user, writes the units, the power helper and two narrow sudoers rules, installs no profiles, and starts nothing. Use `--user NAME` if the user is wrong, and `--gpu-pci ADDR` (one card) or `gpus` in the config (several) if the cards are wrong. `python3 inference/gpus.py list` shows what would be picked. After an update, restart the page: `systemctl --user restart engine-status`. Re-running is safe: it never overwrites profiles, the login, tokens or a running model.
 
 After it finishes, verify (read-only):
 
@@ -57,14 +57,15 @@ Do not edit the source to adapt a box. Start with detection, which changes nothi
 python3 ~/inference/launcher.py detect > /tmp/detect.json
 ```
 
-Show the human the engines, the proposed profiles, what was skipped and why, and every entry in `moves`.
+Show the human the engines, the proposed profiles (for each, its source unit and whether that unit is running), what was skipped and why, and every entry in `moves`. Profiles copied from the box's services are the ones to prefer; compare each `argv` with `systemctl cat <unit>`. Model files do not have to be moved for them.
 
 - **[ASK] Consolidate models** (`detect --consolidate`): moves the listed files into the model folders and leaves a symlink at each old path. List the files and sizes and get a yes. Do not move a file the human wants left alone; if there is one, move the others by hand.
+- **[NEVER] disable or edit an engine service on your own.** `switch` and `inference.service` refuse while a unit that has a profile is running or enabled; disabling it takes that model offline and needs `sudo`, so it is the human's step (section 4).
 - **[ASK] Write** (`detect --write`): creates the config (`~/.config/inference-control/config.json`) and every proposed profile that passes its checks. To keep only some, write just the config and the wanted profiles from the JSON. Existing files are never overwritten.
 
-Generated profiles carry engine defaults only and are untested. The shipped profiles are the author's: any that `launcher.py check` fails on this box can be deleted with the human's agreement, and `~/inference-profiles/active` must name one that works. To write or adjust a profile by hand (copy the closest one):
+Generated profiles are untested: those made from model files carry engine defaults only. The installer copies no profiles; `inference/profiles/` in the repo holds the author's, for reference only. A box installed by an earlier version may still have those copies and `active` set to `inkling`: any that `launcher.py check` fails there can be deleted with the human's agreement (`rm`, built-ins cannot be deleted through the page). `~/inference-profiles/active` must name one that passes `launcher.py check` before `inference.service` is enabled. To write or adjust a profile by hand:
 
-- Required fields: `title`, `engine`, `model`, `port` (use 8081), `health`, `ready_timeout_s`, `cwd`, `env`, `argv` (the exact command, with `--host 0.0.0.0 --port 8081` or the engine's equivalent), `kind` (`llama`, `radiance` or `strata`, so the editor knows which settings exist), `notes`. Copy an example profile to see the remaining optional fields (`files`, `strict_port`).
+- Required fields: `title`, `engine`, `model`, `port` (use 8081), `health`, `ready_timeout_s`, `cwd`, `env`, `argv` (the exact command, with `--host 0.0.0.0 --port 8081` or the engine's equivalent), `kind` (`llama`, `radiance` or `strata`, so the editor knows which settings exist), `notes`. See the examples in `inference/profiles/` for the remaining optional fields (`files`, `strict_port`).
 - The engine must run in the foreground, exit on SIGTERM, and serve an OpenAI-style API on the profile's port.
 - Use `$HOME` in paths. Model paths must be files under the model folders in `model_dirs` in the config.
 - Radiance: set `"strict_port": true` and put the config in `~/inference-profiles/radiance/NAME.yaml`. It cannot bind a port that a stopped server's sockets still hold, and the launcher waits for the port to free up.
@@ -83,7 +84,7 @@ Fix every `FAIL` (missing program, missing folder, missing model file) before co
 
 1. **Page:** `systemctl --user enable --now engine-status` (as the user), or `sudo scripts/install.sh --enable`. Needs a login first: the human runs `python3 ~/status-page/server.py --set-password`. Until a password exists the page refuses everything (503); that is correct.
 2. **Power limit service** (if power control exists): `sudo systemctl enable --now gpu-power-limit`. It applies `/etc/gpu-power-limit.d/<pci>` (watts, one file per card; the installer fills in each card's current limit) at boot. Check each value is inside that card's own range and ask the human what they want; do not pick a number. On NVIDIA it also turns on persistence mode.
-3. **Inference service:** this stops whatever else uses the GPU. State exactly what will stop and for how long, get a yes, then `sudo systemctl enable --now inference`. Put the old service's settings into a profile first so it can be switched back to.
+3. **Inference service:** this stops whatever else uses the GPU. State exactly what will stop and for how long, and get a yes. The human runs `sudo systemctl disable --now <unit>` for every engine unit that has a profile, then you `launcher.py switch NAME`, then the human runs `sudo systemctl enable inference`. Note which units were enabled and running before, for Undo.
 
 ## 5. Verify
 

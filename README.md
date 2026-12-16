@@ -2,7 +2,7 @@
 
 Per-server control for a GPU inference box: one service that runs whichever engine **profile** is active, a web page to see and change what is running, GPU power-limit control (one or several GPUs, AMD or NVIDIA), and an **MCP endpoint** so an agent can do the same with typed, validated tools instead of a shell.
 
-Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the built-in engine list and example profiles are the author's. For another machine, `launcher.py detect` proposes a config file and profiles from what is installed (see [Config and detection](#config-and-detection)); an AI agent following [AGENTS.md](AGENTS.md) reviews them with you, asking before anything privileged. Without an agent, review them by hand.
+Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the built-in engine list and the example profiles in the repo are the author's. For another machine, `launcher.py detect` proposes a config file and profiles from the engine services and model files already there (see [Config and detection](#config-and-detection)); an AI agent following [AGENTS.md](AGENTS.md) reviews them with you, asking before anything privileged. Without an agent, review them by hand.
 
 ![The status page: profiles, GPU graphs, tiles and the power-limit control](docs/images/status-page.png)
 
@@ -31,10 +31,10 @@ What that means for the design:
 | `status-page/server.py` | Status page (port 8090), login, profile editor, power slider, and the MCP endpoint at `/mcp`. Python standard library only, runs as a normal user |
 | `inference/launcher.py` | The profile engine: `list`, `check`, `copy`, `set`, `revert`, `delete`, `switch`, `run`. Runs engines from saved profiles; validates every edit |
 | `inference/catalog.py` | The whitelist of settings each engine kind lets a profile change, with types and limits (llama.cpp 39, Radiance 36, Strata 15). Checked against each engine's own `--help` |
-| `inference/profiles/` | Example profiles (Strata, llama.cpp, Radiance). These are the author's; replace them with yours |
+| `inference/profiles/` | Example profiles (Strata, llama.cpp, Radiance) from the author's box, for reference. The installer does not copy them |
 | `inference/boxconfig.py` | The per-box config file: engines, model folders, ports, GPUs |
 | `inference/gpus.py` | Finds and reads the GPUs: AMD from sysfs, NVIDIA through `nvidia-smi` |
-| `inference/detect.py`, `inference/consolidate.py` | `launcher.py detect`: proposes config and profiles, and moves stray model files into the model folders |
+| `inference/detect.py`, `inference/unitscan.py`, `inference/consolidate.py` | `launcher.py detect`: proposes config and profiles (from engine services, then model files), and moves stray model files into the model folders |
 | `tests/` | Unit tests: `python3 -m unittest discover tests` |
 | `inference/inference.service` | The one systemd unit that runs the active profile |
 | `gpu-power/` | Root helper and boot unit for the GPU power limits (AMD via the `power1_cap` hwmon file, NVIDIA via `nvidia-smi -pl`) |
@@ -53,7 +53,7 @@ sudo scripts/install.sh --enable          # or without --enable to install only
 python3 ~/status-page/server.py --set-password
 ```
 
-The installer copies files to the invoking user's home, installs the units, a root helper for the power limit, and two narrow sudoers rules (set power on the listed cards in whole watts inside each card's own range; start/stop/restart/reset-failed of `inference.service`). It never overwrites existing profiles and does not enable `inference.service`: edit `~/inference-profiles/*.json` for your engines and models first, run `python3 ~/inference/launcher.py check`, then `sudo systemctl enable --now inference`.
+The installer copies files to the invoking user's home, installs the units, a root helper for the power limit, and two narrow sudoers rules (set power on the listed cards in whole watts inside each card's own range, listed one rule per value so that `sudo-rs` accepts them; start/stop/restart/reset-failed of `inference.service`). It installs no profiles and does not enable `inference.service`: create profiles in `~/inference-profiles/` first (see [Config and detection](#config-and-detection)), run `python3 ~/inference/launcher.py check`, name one in `~/inference-profiles/active`, then `sudo systemctl enable --now inference`.
 
 To update a box later: `git pull`, then `sudo scripts/install.sh` again, then `systemctl --user restart engine-status` to load the new page code. The installer rewrites code, units and sudoers rules from the repo but leaves your profiles, login, tokens and the running model alone; `inference.service` keeps running until you restart or switch it.
 
@@ -80,10 +80,24 @@ python3 ~/inference/launcher.py detect --write          # creates the config and
 
 Before installing, the same from the checkout: `scripts/install.sh --detect`.
 
-- **What it runs:** only files named `llama-server`, `radiance` or `terminal/bin/strata` under the search roots, owned by root or you and not world-writable, with `--version`.
-- **Profiles:** one per compatible engine and model not already covered, with the engine's default settings and marked `generated`. They are untested: check the GPU device, context and slots. A Strata profile is only proposed when an existing Strata config already names the model.
-- **Never overwritten:** an existing config or profile. Nothing is started, stopped or enabled.
+- **Engine services first:** every system unit and every one of your user units that runs `llama-server`, `radiance` or Strata's `terminal/serve/server.py`, running or not, becomes a profile named after the unit, with the unit's command, environment (`Environment=` and `EnvironmentFile=`), working directory and port, wherever the model files are. The profile records the unit under `source`, and the output says whether it is running. A unit that starts its engine through a shell script or `sh -c`, or whose port cannot be read, is not turned into a profile (a `sh -c` one is listed under `skipped`; a script is not looked into). `ExecStartPre` and the unit's sandboxing or user settings are not carried over.
+- **Secrets:** environment values that look like keys, tokens or passwords are left out, and only their names are mentioned. A unit that passes a secret on its command line, or sets an engine API key in its environment, gets no profile, because the copy would expose the secret or serve without the key. Use a key file (`--api-key-file`) and detect again.
+- **What it runs:** only files named `llama-server`, `radiance` or `terminal/bin/strata`, under the search roots or named by such a service, owned by root or you and not world-writable, with `--version`. It also asks `systemctl` which units are running and enabled.
+- **Model profiles:** then one per compatible engine and model file in the model folders not already covered, with the engine's default settings and marked `generated`. They are untested: check the GPU device, context and slots. A Strata profile is only proposed when an existing Strata config already names the model.
+- **Never overwritten:** an existing config or profile. No service is started, stopped, enabled or edited.
 - **Consolidation:** `.gguf`, `.rad` and `.strata` files outside the model folders are moved into `<model folder>/<source folder name>/`, and a symlink stays at the old path. A file a running process has open (as far as your user can see), or whose destination exists, stays put. Hidden folders such as Hugging Face caches are not searched. Across filesystems the file is copied and compared before the original is replaced.
+
+### Moving off the original services
+
+A profile copied from a unit would run a second model beside that unit. While any such unit is running or enabled (it would start again at boot), `switch`, the page, MCP and `inference.service` itself refuse, and name the command to run. `switch` also refuses if something other than `inference.service` is listening on the profile's port. When the model may go offline:
+
+```bash
+sudo systemctl disable --now strata-qwen4.service     # every unit that has a profile; user units: systemctl --user
+python3 ~/inference/launcher.py switch strata-qwen4
+sudo systemctl enable inference                        # to start at boot
+```
+
+To go back: `sudo systemctl disable --now inference`, then `sudo systemctl enable --now` the original unit. The unit files are never changed. For a unit that should keep running beside `inference.service` (a small model on another GPU, say), delete its profile file from `~/inference-profiles/`.
 
 ## Profiles
 

@@ -293,6 +293,8 @@ def start_switch(name, force=False):
         return 409, {"ok": False, "error": "a switch is already in progress"}
     if inf["legacy_active"]:
         return 409, {"ok": False, "error": "old service still running: " + ", ".join(inf["legacy_active"])}
+    if inf.get("unit_conflicts"):
+        return 409, {"ok": False, "error": "original service still running or enabled: " + ", ".join(c["unit"] for c in inf["unit_conflicts"])}
     subprocess.Popen(["python3", LAUNCHER, "switch", name] + (["--force"] if force else []), start_new_session=True, stdin=subprocess.DEVNULL,
                      stdout=open(f"{HOME}/inference-profiles/switch.out", "a"), stderr=subprocess.STDOUT)
     return 202, {"ok": True, "started": name}
@@ -495,11 +497,11 @@ function doEdit(p,models,active){
  $('dlg').showModal()}
 function renderProfiles(inf,models){
  const T=$('prof');T.replaceChildren();if(!inf){$('pnote').textContent='profiles unavailable';return}
- const sw=inf.switch||{},busy=sw.state==='switching',leg=inf.legacy_active.length>0;
- $('pnote').textContent=leg?'Switching is off until the old service ('+inf.legacy_active.join(', ')+') is retired.':busy?'Switching to '+sw.profile+'…':sw.state==='failed'?'Last switch failed: '+sw.error:'';
+ const sw=inf.switch||{},busy=sw.state==='switching',con=(inf.unit_conflicts||[]).map(c=>c.unit),leg=inf.legacy_active.length>0||con.length>0;
+ $('pnote').textContent=leg?'Switching is off until the old service ('+inf.legacy_active.concat(con).join(', ')+') is stopped and disabled.':busy?'Switching to '+sw.profile+'…':sw.state==='failed'?'Last switch failed: '+sw.error:'';
  row(T,['Profile','Engine','Model','Port','Status','',''],1);
  inf.profiles.forEach(p=>{const on=p.name===inf.active;let st='';
-  if(on&&inf.healthy)st=el('span','serving','pill on');else if(on&&leg)st=el('span','serving (old service)','pill on');else if(on&&(busy||inf.service==='activating'))st='loading…';else if(on)st=inf.service;
+  if(on&&inf.healthy)st=el('span','serving','pill on');else if(on&&inf.legacy_active.length)st=el('span','serving (old service)','pill on');else if(on&&(busy||inf.service==='activating'))st='loading…';else if(on)st=inf.service;
   const b=el('button',on?'Restart':'Switch');b.disabled=busy||leg||p.problems.length>0;b.title=p.problems.join('; ')||p.notes||'';b.onclick=()=>doSwitch(p.name,p.title,on);
   const acts=el('span');acts.style.whiteSpace='nowrap';
   const cp=el('button','Copy');cp.onclick=()=>doCopy(p.name);acts.appendChild(cp);
@@ -593,7 +595,7 @@ def t_status(_):
     g = s["gpu"]
     return {"host": s["host"], "time": s["time"], "gpu": g, "gpus": s["gpus"], "serving": s["served"], "processes": s["running"],
             "active_profile": inf.get("active"), "service": inf.get("service"), "healthy": inf.get("healthy"), "switch": inf.get("switch"),
-            "old_services_running": inf.get("legacy_active"), "units": s["units"]}
+            "old_services_running": inf.get("legacy_active"), "unit_conflicts": inf.get("unit_conflicts"), "units": s["units"]}
 
 
 def t_profile(a):

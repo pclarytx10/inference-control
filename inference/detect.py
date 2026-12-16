@@ -1,8 +1,10 @@
 """Propose a config and profiles for this box (`launcher.py detect`). Read-only unless write=True (create the missing files) or
-move_models=True (see consolidate.py); never starts, stops or enables anything, and never overwrites a file. The only programs run are engine binaries with these exact names, found under the configured
-search roots, owned by root or the current user and not world-writable, with --version and a short timeout."""
+move_models=True (see consolidate.py); never starts, stops, enables or edits a service, and never overwrites a file. Profiles come
+first from the engine services already on the box (see unitscan.py), then from model files in the model folders. The only programs
+run are engine binaries with these exact names, found under the configured search roots or named by a service, owned by root or the
+current user and not world-writable, with --version and a short timeout (and systemctl, for queries)."""
 import glob, json, os, re, stat
-import boxconfig, consolidate
+import boxconfig, consolidate, unitscan
 
 BINARIES = {"llama-server": "llama", "radiance": "radiance", "strata": "strata"}
 SKIP_DIRS = {"node_modules", "site-packages", "venv", "__pycache__", "models"}
@@ -203,6 +205,48 @@ def build_profile(name, eng, model, projectors, port, pd):
     return p, create
 
 
+def unit_engine(u):
+    """The engine entry for the program a unit runs, or None when it may not be run for its version."""
+    binary = u["program"]
+    if u["kind"] == "strata":                              # .../terminal/serve/server.py -> .../terminal/bin/strata
+        binary = os.path.join(os.path.dirname(os.path.dirname(binary)), "bin", "strata")
+    if not trusted(os.path.realpath(binary)):
+        return None
+    e, ver = engine_entry(binary, u["kind"])
+    return {"entry": e, "binary": binary, "version": ver}
+
+
+def unit_profile(u, eng):
+    """A profile that runs what the unit runs."""
+    kind = u["kind"]
+    engine = {"llama": "llama.cpp", "radiance": "Radiance", "strata": "Strata"}[kind]
+    if eng and eng["version"] != "?":
+        engine += f" {eng['version']}"
+    if eng and kind == "llama":
+        backend = re.search(r"\((\w+)\)", eng["entry"]["name"])
+        engine += f" ({backend.group(1)})" if backend else ""
+    p = {"title": u["unit"].removesuffix(".service"), "engine": engine,
+         "model": os.path.basename(u["models"][0]) if u["models"] else "?", "kind": kind, "port": u["port"],
+         "health": "/health" if kind == "llama" else "/v1/models", "ready_timeout_s": 900 if kind == "strata" else 600,
+         "cwd": u["cwd"], "env": u["env"], "argv": u["argv"], "files": u["files"], "generated": True,
+         "source": {"unit": u["unit"], "scope": u["scope"], "active": u["active"], "enabled": u["enabled"]},
+         "notes": " ".join([f"Copied from {u['unit']} ({'running' if u['active'] else 'not running'} when detected)."] + u["notes"])}
+    if kind == "radiance":
+        p["strict_port"] = True
+    return p
+
+
+def same_unit(profiles, u):
+    """Name of an existing profile made from this unit, or running exactly its command."""
+    for name, p in profiles.items():
+        s = p.get("source") or {}
+        if (s.get("unit"), s.get("scope")) == (u["unit"], u["scope"]):
+            return name
+        if [boxconfig.ex(a) for a in p.get("argv", [])] == u["argv"] and {k: boxconfig.ex(v) for k, v in p.get("env", {}).items()} == u["env"]:
+            return name
+    return None
+
+
 def covered(profiles, eng, model):
     """Name of an existing profile that already runs this engine on this model."""
     def real(s):
@@ -212,7 +256,7 @@ def covered(profiles, eng, model):
         argv = [boxconfig.ex(a) for a in p.get("argv", [])]
         if not argv:
             continue
-        same_engine = real(argv[0]) == target
+        same_engine = target in {real(a) for a in argv}
         if eng["entry"]["kind"] == "strata":
             same_engine = any(real(a).startswith(term) for a in argv[1:])
         if same_engine and real(model["path"]) in {real(f) for f in p.get("files", []) + argv}:
@@ -254,6 +298,34 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
     models, projectors = scan_models(cfg["model_dirs"], min_model, min_projector)
     have = existing_profiles(pd)
     proposed, skipped, taken = {}, [], set(have)
+
+    def free(base):
+        name, n = base, 2
+        while name in taken or os.path.exists(f"{pd}/radiance/{name}.yaml"):
+            name, n = f"{base}-{n}", n + 1
+        return name
+
+    units, unit_skips = unitscan.scan()
+    skipped += unit_skips
+    ports = []
+    for u in units:
+        old = same_unit(have, u)
+        if old:
+            skipped.append({"unit": u["unit"], "active": u["active"], "reason": f"profile {old} already covers it"})
+            continue
+        eng = unit_engine(u)
+        if eng and os.path.realpath(eng["binary"]) not in {os.path.realpath(e["binary"]) for e in engines}:
+            if eng["entry"]["name"] in {e["entry"]["name"] for e in engines}:
+                eng["entry"]["name"] += f" [{u['unit'].removesuffix('.service')}]"
+            engines.append(eng)
+        p = unit_profile(u, eng)
+        name = free(slug(u["unit"].removesuffix(".service")))
+        taken.add(name)
+        have[name] = p                                  # so its model gets no second, default-settings profile below
+        if p["port"] != cfg["port"]:
+            p["notes"] += f" Serves on port {p['port']}, not the box's usual {cfg['port']}."
+            ports.append(p["port"])
+        proposed[name] = {"profile": p, "create": {}, "problems": problems(p), "unit": u["unit"], "unit_active": u["active"]}
     for model in models:
         if model["missing"]:
             skipped.append({"model": model["path"], "reason": f"{model['missing']} split part(s) missing"})
@@ -266,9 +338,7 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
                 skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": f"profile {old} already covers it"})
                 continue
             base = slug(model["name"], os.path.basename(eng["entry"]["match"]) if model["kind"] == "llama" else model["kind"])
-            name, n = base, 2
-            while name in taken or os.path.exists(f"{pd}/radiance/{name}.yaml"):
-                name, n = f"{base}-{n}", n + 1
+            name = free(base)
             p, extra = build_profile(name, eng, model, projectors, cfg["port"], pd)
             if p is None:
                 skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": extra})
@@ -278,6 +348,7 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
             proposed[name] = {"profile": p, "create": extra, "problems": bad}
 
     new_cfg = {k: cfg[k] for k in ("model_dirs", "search_roots", "port", "extra_ports", "page_port", "gpu_pci", "gpus")}
+    new_cfg["extra_ports"] = list(dict.fromkeys(new_cfg["extra_ports"] + ports))
     new_cfg = dict(engines=[dict(name=e["entry"]["name"], **{k: v for k, v in e["entry"].items() if k != "name"}) for e in engines], **new_cfg)
     result = {"config_path": boxconfig.path(), "config": new_cfg, "moves": moves, "profiles": proposed, "skipped": skipped, "written": [], "not_written": []}
     if not write:

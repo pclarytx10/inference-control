@@ -1,9 +1,10 @@
 """python3 -m unittest discover tests      (standard library only; no GPU, systemd or real engines needed)"""
 import importlib.util, json, os, shutil, sys, tempfile, unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "inference"))
-import boxconfig, consolidate, detect  # noqa: E402
+import boxconfig, consolidate, detect, unitscan  # noqa: E402
 
 LLAMA = 'echo "version: 12987 (abc)" >&2'
 STRATA = 'echo "strata 0.2.24 (build 2026.12.01)"'
@@ -21,6 +22,15 @@ class Box(unittest.TestCase):
         self.old = dict(os.environ)
         os.environ["HOME"] = self.home
         os.environ["INFERENCE_CONTROL_CONFIG"] = f"{self.tmp}/config.json"
+
+        for name, value in (("SYSTEM_DIRS", [f"{self.tmp}/systemd"]), ("USER_DIRS", ["~/.config/systemd/user"]),   # not this machine's units
+                            ("systemctl", self.systemctl)):
+            p = mock.patch.object(unitscan, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def systemctl(self, *a):
+        return ""
 
     def tearDown(self):
         os.environ.clear()

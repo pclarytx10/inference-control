@@ -11,12 +11,14 @@ A profile is ~/inference-profiles/NAME.json: title, engine, model, port, health,
   launcher.py delete NAME         delete a copy (never a built-in profile, never the active one)
   launcher.py detect [--write] [--consolidate]   propose a config, profiles and model moves for this box as JSON; --write creates the
                                   missing files, --consolidate moves stray model files into the model folders (see detect.py)
+A profile made by detect from a systemd unit names it under "source". While such a unit is running or enabled, switch and run
+refuse: the profile would start a second model beside it.
 Web/CLI callers only ever pass a profile NAME and declared setting values; commands come from the saved files, never from a request.
 Settings a profile exposes are listed under "params" (label, type int|enum|model, limits, and where the value lives: an argv flag,
 a key in a Radiance YAML file, or a key in a Strata JSON file). Values are validated against those limits."""
 import fcntl, json, os, re, shutil, socket, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import boxconfig, catalog
+import boxconfig, catalog, unitscan
 
 HOME = os.path.expanduser("~")
 PD = f"{HOME}/inference-profiles"
@@ -53,6 +55,16 @@ def problems(p):
     if p.get("cwd") and not os.path.isdir(ex(p["cwd"])):
         out.append(f"missing folder {ex(p['cwd'])}")
     return out
+
+
+def unit_conflicts():
+    sources = []
+    for n in names():
+        try:
+            sources.append(load(n).get("source") or {})
+        except (OSError, ValueError, AttributeError):
+            pass
+    return unitscan.conflicts(sources)
 
 
 def active():
@@ -108,7 +120,12 @@ def wait_port(p):
 
 
 def cmd_run():
+    if not active():
+        raise SystemExit("no active profile: choose one with `launcher.py switch NAME` or on the status page")
     p = load(active())
+    found = unit_conflicts()
+    if found:
+        raise SystemExit("refusing to start: " + unitscan.advice(found))
     bad = problems(p)
     if bad:
         raise SystemExit("profile " + p["name"] + " cannot start: " + "; ".join(bad))
@@ -431,12 +448,14 @@ def cmd_list():
         p = load(n)
         rows.append({"name": n, "title": p.get("title"), "engine": p.get("engine"), "model": p.get("model"), "port": p["port"],
                      "notes": p.get("notes"), "problems": problems(p), "copy": is_copy(p), "copy_of": p.get("copy_of"),
+                     "source_unit": (p.get("source") or {}).get("unit"),
                      "has_backup": os.path.isdir(f"{BK}/{n}") and bool(os.listdir(f"{BK}/{n}")),
                      "options": [dict(o, **dict(zip(("set", "value"), read_opt(p, o)))) for o in options(p)]})
     cur = next((r for r in rows if r["name"] == act), None)
     up = bool(cur and svc == "active" and health(load(act), 2))
     print(json.dumps({"active": act, "service": svc, "healthy": up, "switch": st, "profiles": rows,
-                      "legacy_active": [u for u in LEGACY if sctl("is-active", u) == "active"]}))
+                      "legacy_active": [u for u in LEGACY if sctl("is-active", u) == "active"],
+                      "unit_conflicts": [{"unit": u, "scope": s, "why": w} for u, s, w in unit_conflicts()]}))
 
 
 def wait_ready(p, limit):
@@ -461,6 +480,14 @@ def cmd_switch(name, force=False):
     if leg:
         state(state="failed", profile=name, error=f"old service still running: {', '.join(leg)}; cut over first")
         raise SystemExit(f"refusing: {', '.join(leg)} is active (it would be stopped; cut over first)")
+    found = unit_conflicts()
+    if found:
+        state(state="failed", profile=name, error=unitscan.advice(found))
+        raise SystemExit("refusing: " + unitscan.advice(found))
+    if sctl("is-active", UNIT) in ("inactive", "failed") and not port_free(new["port"], True):
+        err = f"something other than {UNIT} is listening on port {new['port']}; stop it first"
+        state(state="failed", profile=name, error=err)
+        raise SystemExit("refusing: " + err)
     bad = problems(new)
     if bad:
         state(state="failed", profile=name, error="; ".join(bad))

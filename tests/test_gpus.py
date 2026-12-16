@@ -1,5 +1,5 @@
 """GPU discovery, power-limit requests and the root helper, against a fake /sys and a fake nvidia-smi."""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -109,6 +109,29 @@ class Discovery(Fake):
             with self.assertRaises(boxconfig.ConfigError):
                 boxconfig.validate(dict(boxconfig.defaults(), gpus=bad))
         boxconfig.validate(dict(boxconfig.defaults(), gpus=[A1, N1]))
+
+
+class SudoRules(unittest.TestCase):
+    """The installer's power_rules function, run on its own."""
+
+    def rules(self, limits):
+        with open(os.path.join(REPO, "scripts", "install.sh")) as f:
+            fn = re.search(r"^power_rules\(\) \{.*?^\}$", f.read(), re.M | re.S).group(0)
+        out = subprocess.run(["bash", "-c", fn + "\npower_rules bob"], input=limits, capture_output=True, text=True, check=True).stdout
+        prefix = "bob ALL=(root) NOPASSWD: /usr/local/sbin/gpu-power-set "
+        self.assertTrue(all(line.startswith(prefix) for line in out.splitlines()))
+        return [line[len(prefix):] for line in out.splitlines()]
+
+    def test_one_literal_rule_per_value_in_each_cards_range(self):
+        r = self.rules("0000:04:00.0 350 100 400\n0000:0a:00.0 250 200 300\n")
+        self.assertEqual(sum(x.startswith("0000\\:04\\:00.0 ") for x in r), 301)
+        self.assertEqual(sum(x.startswith("0000\\:0a\\:00.0 ") for x in r), 101)
+        self.assertEqual([x for x in r if " " not in x], [str(w) for w in range(100, 401)])   # first card only
+        self.assertFalse([x for x in r if "[" in x or "*" in x])
+
+    def test_no_range_no_rules_and_zero_minimum(self):
+        r = self.rules("0000:04:00.0 - - -\n0000:0a:00.0 12 0 12\n")
+        self.assertEqual(r, ["0000\\:0a\\:00.0 %d" % w for w in (10, 11, 12)])
 
 
 class SetPower(Fake):
