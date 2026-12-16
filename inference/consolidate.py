@@ -42,8 +42,25 @@ def stray_files(cfg, min_model, min_projector):
     return out
 
 
+def generic(folder):
+    """A folder whose name says nothing about what is in it."""
+    name = os.path.basename(folder).lower()
+    return name in GENERIC or bool(re.fullmatch(r"[0-9a-f]{32,}", name))
+
+
+def groups(folder, files):
+    """Files that move together. A folder named after its contents moves as one; loose models in a generic folder move one by one
+    (split parts together), unless a projector there has to stay beside its model."""
+    if not generic(folder) or any("mmproj" in os.path.basename(f).lower() for f in files):
+        return [files]
+    out = {}
+    for f in files:
+        out.setdefault(SPLIT.sub("", os.path.splitext(os.path.basename(f))[0]), []).append(f)
+    return list(out.values())
+
+
 def destination_dir(cfg, folder, files):
-    """The model folder for this group (files from one folder stay together) plus a subfolder named after the source."""
+    """The model folder for this group plus a subfolder named after the source folder, or after the model if that name is generic."""
     exts = {os.path.splitext(f)[1].lower() for f in files}
     ext = next(e for e in (".strata", ".rad", ".gguf") if e in exts)
     dirs = [boxconfig.ex(d["path"]) for d in cfg["model_dirs"] if ext in d["extensions"]]
@@ -51,7 +68,7 @@ def destination_dir(cfg, folder, files):
         return None
     base = next((d for d in dirs if os.path.basename(d.rstrip("/")) == EXTS[ext]), dirs[0])
     sub = os.path.basename(folder)
-    if sub.lower() in GENERIC or re.fullmatch(r"[0-9a-f]{32,}", sub):
+    if generic(folder):
         sub = SPLIT.sub("", os.path.splitext(os.path.basename(files[0]))[0])
     return os.path.join(base, sub)
 
@@ -83,34 +100,35 @@ def plan(cfg, min_model, min_projector, in_use=None):
     """[{from, to, gb, same_filesystem, blocked}] ; blocked is None or why the file would be left where it is."""
     in_use = open_files() if in_use is None else in_use
     moves, targets, needed = [], set(), {}
-    for folder, files in sorted(stray_files(cfg, min_model, min_projector).items()):
-        dest = destination_dir(cfg, folder, files)
-        busy = any(os.path.realpath(f) in in_use for f in files)
-        for f in files:
-            size = os.path.getsize(f)
-            to = os.path.join(dest, os.path.basename(f)) if dest else None
-            m = {"from": f, "to": to, "gb": round(size / 1e9, 1), "same_filesystem": None, "blocked": None}
-            moves.append(m)
-            if not to:
-                m["blocked"] = "no model folder is configured for this file type"
-                continue
-            at = existing_parent(dest)
-            dev = os.stat(at).st_dev
-            m["same_filesystem"] = os.stat(f).st_dev == dev
-            if busy:
-                m["blocked"] = "in use by a running process"
-            elif os.path.lexists(to) or to in targets:
-                m["blocked"] = "something with that name is already there"
-            elif not os.access(at, os.W_OK | os.X_OK):
-                m["blocked"] = f"cannot write to {at}"
-            elif not os.access(folder, os.W_OK | os.X_OK):
-                m["blocked"] = f"cannot write to {folder}"
-            elif not m["same_filesystem"]:
-                if needed.get(dev, 0) + size > shutil.disk_usage(at).free:
-                    m["blocked"] = "not enough free space"
-                else:
-                    needed[dev] = needed.get(dev, 0) + size
-            targets.add(to)
+    for folder, found in sorted(stray_files(cfg, min_model, min_projector).items()):
+        for files in groups(folder, found):
+            dest = destination_dir(cfg, folder, files)
+            busy = any(os.path.realpath(f) in in_use for f in files)
+            for f in files:
+                size = os.path.getsize(f)
+                to = os.path.join(dest, os.path.basename(f)) if dest else None
+                m = {"from": f, "to": to, "gb": round(size / 1e9, 1), "same_filesystem": None, "blocked": None}
+                moves.append(m)
+                if not to:
+                    m["blocked"] = "no model folder is configured for this file type"
+                    continue
+                at = existing_parent(dest)
+                dev = os.stat(at).st_dev
+                m["same_filesystem"] = os.stat(f).st_dev == dev
+                if busy:
+                    m["blocked"] = "in use by a running process"
+                elif os.path.lexists(to) or to in targets:
+                    m["blocked"] = "something with that name is already there"
+                elif not os.access(at, os.W_OK | os.X_OK):
+                    m["blocked"] = f"cannot write to {at}"
+                elif not os.access(folder, os.W_OK | os.X_OK):
+                    m["blocked"] = f"cannot write to {folder}"
+                elif not m["same_filesystem"]:
+                    if needed.get(dev, 0) + size > shutil.disk_usage(at).free:
+                        m["blocked"] = "not enough free space"
+                    else:
+                        needed[dev] = needed.get(dev, 0) + size
+                targets.add(to)
     return moves
 
 

@@ -8,9 +8,12 @@ A profile is ~/inference-profiles/NAME.json: title, engine, model, port, health,
   launcher.py copy SRC NEW        duplicate a profile (and its own config file) under a new name
   launcher.py set NAME            change settings listed in catalog.py (value null = remove, the engine default applies); JSON on stdin
   launcher.py revert NAME         undo the last edit (the last 10 versions are kept in ~/inference-profiles/.backup)
-  launcher.py delete NAME         delete a copy (never a built-in profile, never the active one)
+  launcher.py delete NAME         delete a profile (never the active one); the file is moved to ~/inference-profiles/deleted/
+  launcher.py choices             the engines found on this box and the models each can run, as JSON
+  launcher.py new NAME            a new profile with default settings; reads {"engine": ..., "model": ...} from stdin, both from `choices`
   launcher.py detect [--write] [--consolidate]   propose a config, profiles and model moves for this box as JSON; --write creates the
                                   missing files, --consolidate moves stray model files into the model folders (see detect.py)
+  launcher.py detect --add-engines   add newly installed engines to the existing config file
 A profile made by detect from a systemd unit names it under "source". While such a unit is running or enabled, switch and run
 refuse: the profile would start a second model beside it.
 Web/CLI callers only ever pass a profile NAME and declared setting values; commands come from the saved files, never from a request.
@@ -423,17 +426,30 @@ def cmd_revert(name):
 
 
 def cmd_delete(name):
-    p = load(name)
-    if not is_copy(p):
-        raise SystemExit("built-in profiles cannot be deleted")
+    load(name)
     if active() == name:
         raise SystemExit("this profile is active; switch to another first")
+    p = load(name)
     cfg = cfg_path(p)
-    if cfg and cfg.startswith(PD) and os.path.basename(cfg).startswith(name + "."):
-        os.remove(cfg)
-    os.remove(f"{PD}/{name}.json")
+    gone = f"{PD}/deleted"
+    os.makedirs(gone, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if cfg and cfg.startswith(PD) and os.path.basename(cfg).startswith(name + ".") and os.path.exists(cfg):
+        os.replace(cfg, f"{gone}/{stamp}-{os.path.basename(cfg)}")
+    os.replace(f"{PD}/{name}.json", f"{gone}/{stamp}-{name}.json")
     shutil.rmtree(f"{BK}/{name}", ignore_errors=True)
     print("deleted")
+
+
+def cmd_new(name):
+    import detect
+    req = json.load(sys.stdin)
+    if not NAME_RE.match(name or "") or name == "state":
+        raise SystemExit("name: lowercase letters, digits, . _ - only")
+    if name in names():
+        raise SystemExit(f"{name} already exists")
+    detect.new_profile(PD, name, str(req.get("engine", "")), str(req.get("model", "")), problems)
+    print(f"created {name}")
 
 
 def cmd_list():
@@ -527,6 +543,14 @@ if __name__ == "__main__":
         sys.exit(cmd_check(a[1:]))
     elif a[:1] == ["list"]:
         cmd_list()
+    elif a == ["detect", "--add-engines"]:
+        import detect
+        print(json.dumps(detect.add_engines(), indent=1))
+    elif a == ["choices"]:
+        import detect
+        print(json.dumps(detect.choices()))
+    elif a[:1] == ["new"] and len(a) == 2:
+        cmd_new(a[1])
     elif a[:1] == ["detect"] and set(a[1:]) <= {"--write", "--consolidate"}:
         import detect
         print(json.dumps(detect.run(PD, problems, write="--write" in a, move_models="--consolidate" in a), indent=1))

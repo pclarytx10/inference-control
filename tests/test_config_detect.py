@@ -210,6 +210,80 @@ class Detect(Box):
         self.assertIn("profile mine already covers it", [s["reason"] for s in r["skipped"]])
 
 
+class Profiles(Box):
+    """New profile, delete, adding engines, and what detection leaves out."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.program(f"{self.home}/llama.cpp/build/bin/llama-server", LLAMA)
+        self.model = self.file(f"{self.models}/q/q.gguf", size=200)
+        self.config(engines=[])
+
+    def launcher(self):
+        spec = importlib.util.spec_from_file_location("t_profiles", os.path.join(REPO, "inference/launcher.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_new_profile_only_from_what_was_found(self):
+        c = detect.choices(100, 10)["engines"]
+        self.assertEqual([(e["name"], [m["path"] for m in e["models"]]) for e in c], [("llama.cpp", [self.model])])
+        for engine, model in (("llama.cpp", "/etc/passwd"), ("/bin/sh", self.model)):
+            with self.assertRaises(SystemExit):
+                detect.new_profile(self.pd, "x", engine, model, lambda p: [], 100, 10)
+        self.assertEqual(os.listdir(self.pd), [])
+        detect.new_profile(self.pd, "x", "llama.cpp", self.model, lambda p: [], 100, 10)
+        with open(f"{self.pd}/x.json") as f:
+            self.assertEqual(json.load(f)["argv"][:3], [self.bin, "-m", self.model])
+        with self.assertRaises(SystemExit):
+            detect.new_profile(self.pd, "x", "llama.cpp", self.model, lambda p: [], 100, 10)
+
+    def test_strata_config_may_name_a_later_part_of_a_split_model(self):
+        self.program(f"{self.home}/Strata-1/terminal/bin/strata", STRATA)
+        parts = [self.file(f"{self.models}/s/s-0000{i}-of-00002.gguf", size=200) for i in (1, 2)]
+        self.file(f"{self.home}/Strata-1/terminal/strata-s.json", json.dumps({"args": ["--ple-gguf", parts[1]]}))
+        strata = [e for e in detect.choices(100, 10)["engines"] if e["kind"] == "strata"]
+        self.assertEqual([m["path"] for m in strata[0]["models"]], [parts[0]])
+
+    def test_one_profile_per_model_and_no_helpers_or_backups(self):
+        self.program(f"{self.home}/llama.cpp-two/build/bin/llama-server", LLAMA)
+        self.program(f"{self.home}/llama.cpp/build/bin.bak-old/llama-server", LLAMA)
+        for n in ("trunk40-x.gguf", "Big-PLE-Q8_0.gguf"):
+            self.file(f"{self.models}/q/{n}", size=200)
+        r = self.detect()
+        self.assertEqual([p["profile"]["files"] for p in r["profiles"].values()], [[self.model]])
+        self.assertEqual(len(r["config"]["engines"]), 2)
+
+    def test_add_engines_keeps_what_the_file_has(self):
+        self.config(engines=[{"name": "mine", "kind": "llama", "path": "/x", "match": "x"}], page_port=9002)
+        self.assertEqual(detect.add_engines()["added"], ["llama.cpp"])
+        self.assertEqual([e["name"] for e in boxconfig.load()["engines"]], ["mine", "llama.cpp"])
+        self.assertEqual(boxconfig.load()["page_port"], 9002)
+        self.assertTrue(os.path.exists(boxconfig.path() + ".bak"))
+        self.assertEqual(detect.add_engines()["added"], [])
+
+    def test_page_finds_engines_without_a_restart(self):
+        spec = importlib.util.spec_from_file_location("t_page", os.path.join(REPO, "status-page/server.py"))
+        page = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(page)
+        page.LAUNCHER = os.path.join(REPO, "inference/launcher.py")
+        self.assertEqual(page.engine_versions(), [])
+        code, res = page.find_engines()
+        self.assertEqual((code, res["added"]), (200, ["llama.cpp"]))
+        self.assertEqual([e["name"] for e in page.engine_versions()], ["llama.cpp"])
+
+    def test_delete_moves_any_inactive_profile_aside(self):
+        launcher = self.launcher()
+        for n in ("a", "b"):
+            self.file(f"{self.pd}/{n}.json", json.dumps({"argv": [self.bin]}))
+        self.file(f"{self.pd}/active", "a\n")
+        with self.assertRaises(SystemExit):
+            launcher.cmd_delete("a")
+        launcher.cmd_delete("b")
+        self.assertEqual(launcher.names(), ["a"])
+        self.assertEqual([f.split("-", 2)[2] for f in os.listdir(f"{self.pd}/deleted")], ["b.json"])
+
+
 class Consolidate(Box):
     def setUp(self):
         super().setUp()
@@ -235,6 +309,16 @@ class Consolidate(Box):
         self.assertEqual(os.path.getsize(self.a), 200)
         self.assertEqual([p["profile"]["argv"][2] for p in r["profiles"].values()], [new])
         self.assertEqual(detect.run(self.pd, lambda p: [], min_model=100, min_projector=10)["moves"], [])
+
+    def test_loose_models_in_a_generic_folder_get_their_own_folders(self):
+        loose = f"{self.home}/models"
+        one = self.file(f"{loose}/alpha.gguf", size=200)
+        parts = [self.file(f"{loose}/beta-0000{i}-of-00002.gguf", size=200) for i in (1, 2)]
+        moves = consolidate.plan(boxconfig.load(), 100, 10, in_use={one})
+        got = {m["from"]: (m["to"], m["blocked"]) for m in moves if m["from"].startswith(loose + "/")}
+        self.assertEqual(got[one], (f"{self.models}/alpha/alpha.gguf", "in use by a running process"))
+        for p in parts:                                                  # a busy neighbour does not hold them back
+            self.assertEqual(got[p], (f"{self.models}/beta/{os.path.basename(p)}", None))
 
     def test_open_files_and_existing_names_are_left_alone(self):
         cfg = boxconfig.load()

@@ -60,9 +60,29 @@ def num(path, scale=1.0):
         return None
 
 
+def reload_engines():
+    """Read the engine list from the config file again, so an added or removed engine shows without a restart."""
+    try:
+        ENGINES[:] = [dict(e, path=boxconfig.ex(e["path"])) for e in boxconfig.load()["engines"]]
+    except boxconfig.ConfigError:
+        pass                                    # keep the list that was in effect
+
+
+def find_engines():
+    """Add engines that are installed but not listed. Takes no input: it looks only under the config's search roots."""
+    r = subprocess.run(["python3", LAUNCHER, "detect", "--add-engines"], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        msg = (r.stdout + r.stderr).strip().splitlines()
+        return 400, {"ok": False, "error": msg[-1] if msg else "failed"}
+    reload_engines()
+    _cache["engines"] = None
+    return 200, {"ok": True, "added": json.loads(r.stdout)["added"]}
+
+
 def engine_versions():
     if _cache["engines"] and time.time() - _cache["t"] < 600:
         return _cache["engines"]
+    reload_engines()
     out = []
     for e in ENGINES:
         ver, ok = boxconfig.version(e)
@@ -301,7 +321,7 @@ def start_switch(name, force=False):
 
 
 def profile_action(data):
-    """copy / set / revert / delete: only profile names and declared setting values are passed on; launcher.py validates everything."""
+    """copy / set / revert / delete / new: only profile names and declared setting values are passed on; launcher.py validates everything."""
     act, name = data.get("action"), str(data.get("name", ""))
     if act == "copy":
         cmd, stdin = ["copy", name, str(data.get("new", ""))], None
@@ -311,11 +331,21 @@ def profile_action(data):
         cmd, stdin = ["revert", name], None
     elif act == "delete":
         cmd, stdin = ["delete", name], None
+    elif act == "new":
+        cmd, stdin = ["new", name], json.dumps({"engine": str(data.get("engine", "")), "model": str(data.get("model", ""))})
     else:
         return 400, {"ok": False, "error": "unknown action"}
-    r = subprocess.run(["python3", LAUNCHER] + cmd, input=stdin, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["python3", LAUNCHER] + cmd, input=stdin, capture_output=True, text=True, timeout=120)
     msg = (r.stdout + r.stderr).strip().splitlines()
     return (200, {"ok": True}) if r.returncode == 0 else (400, {"ok": False, "error": msg[-1] if msg else "failed"})
+
+
+def profile_choices():
+    """Engines and the models each can run, for a new profile. Looks at the disk and asks engines their version, so it is slow."""
+    try:
+        return json.loads(subprocess.run(["python3", LAUNCHER, "choices"], capture_output=True, text=True, timeout=120).stdout)
+    except Exception:
+        return {"engines": []}
 
 
 _last_set = {}   # PCI address -> time of the last change
@@ -372,7 +402,7 @@ svg{width:100%;height:60px;display:block}
 <nav id=tabs role=tablist hidden><button role=tab data-tab=overview>Overview</button><button role=tab data-tab=power>Power &amp; temperatures</button></nav>
 <div id=tab-overview><h2>Running now</h2><table id=run></table>
 <dialog id=dlg><form method=dialog id=dform></form></dialog>
-<h2>Profiles</h2><div id=pnote class=sub></div><table id=prof></table>
+<h2>Profiles <button type=button onclick=doNew()>New profile</button></h2><div id=pnote class=sub></div><table id=prof></table>
 <h2 id=gpuhead>GPU</h2>
 <div id=legend class=sub style="margin-bottom:8px" hidden></div>
 <div class=charts>
@@ -381,7 +411,7 @@ svg{width:100%;height:60px;display:block}
 <div class=card><div class=k id=mhead>Last 10 min: memory use</div><svg id=mchart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
 <div class=card><div class=k id=chead>Last 10 min: clock speeds</div><svg id=cchart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
 </div>
-<div id=single><div class=grid id=gpu></div><div id=pwr></div></div><h2>Engines</h2><table id=eng></table>
+<div id=single><div class=grid id=gpu></div><div id=pwr></div></div><h2>Engines <button type=button onclick=findEngines(this)>Find new engines</button></h2><div id=enote class=sub></div><table id=eng></table>
 <h2>Models on disk</h2><table id=mod></table>
 <h2>Services</h2><div id=units></div></div>
 <div id=tab-power hidden><div id=cards></div><h2>CPU</h2><div class=grid id=cpu></div></div>
@@ -466,7 +496,28 @@ async function doSwitch(n,title,restart){
  if(!j.ok)alert('Not switched: '+j.error);load()}
 async function post(path,body){const x=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'status-page'},body:JSON.stringify(body)});return x.json()}
 async function doCopy(n){const nn=prompt('Name for the copy (lowercase letters, digits, . _ -):',n+'-2');if(!nn)return;const j=await post('api/profile',{action:'copy',name:n,new:nn});if(!j.ok)alert('Not copied: '+j.error);load()}
-async function doDelete(n,t){if(!confirm('Delete the profile "'+t+'"? Its saved settings are removed. Model files are not touched.'))return;const j=await post('api/profile',{action:'delete',name:n});if(!j.ok)alert('Not deleted: '+j.error);load()}
+async function doDelete(n,t){if(!confirm('Delete the profile "'+t+'"? It is moved to inference-profiles/deleted on the box. Model files are not touched.'))return;const j=await post('api/profile',{action:'delete',name:n});if(!j.ok)alert('Not deleted: '+j.error);load()}
+async function findEngines(b){const n=$('enote');b.disabled=true;n.textContent='Looking for new engines…';
+ try{const j=await post('api/engines',{});n.textContent=j.ok?(j.added.length?'Added: '+j.added.join(', '):'No new engines found. Put a build under your home folder, /opt or /usr/local.'):j.error}
+ catch(e){n.textContent='Could not look for engines.'}b.disabled=false;load()}
+async function doNew(){
+ const f=$('dform');f.replaceChildren();f.style.cssText='min-width:min(520px,86vw)';f.appendChild(el('b','New profile'));
+ const msg=el('div','Looking for engines and models…','sub');msg.style.margin='8px 0';
+ const cancel=el('button','Cancel');cancel.type='button';cancel.onclick=()=>$('dlg').close();f.append(msg,cancel);$('dlg').showModal();
+ let c;try{c=await(await fetch('api/choices')).json()}catch(e){c={engines:[]}}
+ const engines=c.engines.filter(e=>e.models.length);
+ if(!engines.length){msg.textContent='No engine with a model it can run was found.';return}
+ msg.textContent='Starts with the engine defaults. Use Edit afterwards to change settings.';
+ const name=el('input');const es=el('select'),ms=el('select');
+ const option=(s,v,t)=>{const o=el('option',t);o.value=v;s.appendChild(o)};
+ engines.forEach((e,i)=>option(es,i,e.name));
+ const fill=()=>{ms.replaceChildren();engines[es.value].models.forEach(m=>option(ms,m.path,m.name))};es.onchange=fill;fill();
+ const bar=el('div');bar.style.cssText='display:flex;gap:8px;justify-content:flex-end;margin-top:12px';
+ const make=el('button','Create');make.type='button';make.onclick=async()=>{make.disabled=true;
+  const j=await post('api/profile',{action:'new',name:name.value,engine:engines[es.value].name,model:ms.value});
+  if(j.ok){$('dlg').close();load()}else{msg.textContent=j.error;msg.className='sub bad';make.disabled=false}};
+ bar.append(cancel,make);
+ f.replaceChildren(el('b','New profile'),msg,el('label','Name (lowercase letters, digits, . _ -)'),name,el('label','Engine'),es,el('label','Model'),ms,bar)}
 function doEdit(p,models,active){
  const f=$('dform');f.replaceChildren();f.style.cssText='max-height:72vh;overflow:auto;min-width:min(520px,86vw);padding-right:6px';f.appendChild(el('b','Edit '+(p.title||p.name)));
  const note=el('div','Tick a setting to set it; unticked settings are left out, so the engine uses its own default.','sub');note.style.margin='4px 0 8px';f.appendChild(note);
@@ -506,7 +557,7 @@ function renderProfiles(inf,models){
   const acts=el('span');acts.style.whiteSpace='nowrap';
   const cp=el('button','Copy');cp.onclick=()=>doCopy(p.name);acts.appendChild(cp);
   {acts.append(' ');const ed=el('button','Edit');ed.onclick=()=>doEdit(p,models,on);acts.appendChild(ed);
-   if(p.copy&&!on){acts.append(' ');const dl=el('button','Delete');dl.onclick=()=>doDelete(p.name,p.title||p.name);acts.appendChild(dl)}}
+   if(!on){acts.append(' ');const dl=el('button','Delete');dl.onclick=()=>doDelete(p.name,p.title||p.name);acts.appendChild(dl)}}
   row(T,[el('span',(p.title||p.name)+(p.copy?'  (copy of '+p.copy_of+')':''),on?'v':''),p.engine,p.model,p.port,st,b,acts])})}
 async function load(){
  let s;try{const r=await fetch('api/status');if(r.status===401){location='login';return}s=await r.json()}catch(e){$('sub').textContent='cannot reach server';return}
@@ -631,6 +682,7 @@ def t_switch(a):
 TOOLS = {
  "get_status": ("read", t_status, "Everything live: for every GPU (gpus) power, power limit, temperatures, fan, memory, what is serving on which port, the active profile, health and switch state.", {}, {}),
  "list_engines": ("read", lambda a: engine_versions(), "Installed inference engines with versions and paths.", {}, {}),
+ "add_engines": ("control", lambda a: find_engines()[1], "Look for newly installed engines under the box's search folders and add them to the engine list. Returns the names added.", {}, {}),
  "list_models": ("read", lambda a: model_files(), "Model files found on the box with directory, name and size.", {}, {}),
  "list_profiles": ("read", lambda a: [_profile_summary(p, _inf()) for p in _inf()["profiles"]], "All profiles: name, title, engine, model, port, which is active, problems (e.g. missing files), whether it is a copy.", {}, {}),
  "get_profile": ("read", t_profile, "One profile with every editable setting: key, type, limits or allowed values, and whether/what it is currently set to.", {"name": {"type": "string"}}, {}),
@@ -639,7 +691,9 @@ TOOLS = {
  "copy_profile": ("control", lambda a: _act("copy", a, new=str(a.get("new", ""))), "Copy a profile (and its own config file) under a new name: lowercase letters, digits, . _ -.", {"name": {"type": "string"}, "new": {"type": "string"}}, {}),
  "edit_profile": ("control", lambda a: _act("set", a, title=a.get("title"), values=a.get("values") or {}), "Change settings of a profile (get_profile lists the keys, types and limits). values maps key -> value; true for an on/off flag; null removes the setting so the engine default applies. Everything is validated first; nothing is applied if one value is wrong. A backup is kept. Does not affect what is running; call switch_profile with restart=true to apply it to the active profile.", {"name": {"type": "string"}, "title": {"type": "string"}, "values": {"type": "object"}}, {}),
  "undo_profile_edit": ("control", lambda a: _act("revert", a), "Restore a profile to how it was before its last edit (last 10 saves are kept).", {"name": {"type": "string"}}, {"destructiveHint": True}),
- "delete_profile": ("control", lambda a: _act("delete", a), "Delete a COPIED profile (built-in ones and the active one cannot be deleted). Model files are not touched.", {"name": {"type": "string"}}, {"destructiveHint": True}),
+ "list_profile_choices": ("read", lambda a: profile_choices(), "Engines found on the box and the models each can run: what create_profile accepts. Takes a few seconds.", {}, {}),
+ "create_profile": ("control", lambda a: _act("new", a, engine=a.get("engine", ""), model=a.get("model", "")), "Create a profile with the engine's default settings from an engine name and model path given by list_profile_choices. Name: lowercase letters, digits, . _ -. Does not start it.", {"name": {"type": "string"}, "engine": {"type": "string"}, "model": {"type": "string"}}, {}),
+ "delete_profile": ("control", lambda a: _act("delete", a), "Delete a profile (not the active one). The file is moved to inference-profiles/deleted on the box. Model files are not touched.", {"name": {"type": "string"}}, {"destructiveHint": True}),
 }
 
 
@@ -755,6 +809,8 @@ class H(BaseHTTPRequestHandler):
             return
         if path in ("/", "/index.html"):
             body, ctype = PAGE.encode(), "text/html; charset=utf-8"
+        elif path == "/api/choices":
+            body, ctype = json.dumps(profile_choices()).encode(), "application/json"
         elif path == "/api/status":
             body, ctype = json.dumps(status()).encode(), "application/json"
         else:
@@ -780,7 +836,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(303, "", headers=[("Location", "/login"), ("Set-Cookie", "sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")])
         if not self._gate(path0):
             return
-        if self.path.split("?")[0] not in ("/api/power", "/api/switch", "/api/profile"):
+        if self.path.split("?")[0] not in ("/api/power", "/api/switch", "/api/profile", "/api/engines"):
             self.send_error(404)
             return
         host, origin = self.headers.get("Host", ""), self.headers.get("Origin")
@@ -793,6 +849,8 @@ class H(BaseHTTPRequestHandler):
                 data = json.loads(self.rfile.read(n) or b"{}")
                 if self.path.split("?")[0] == "/api/switch":
                     code, res = start_switch(str(data.get("profile", "")), data.get("force") is True)
+                elif self.path.split("?")[0] == "/api/engines":
+                    code, res = find_engines()
                 elif self.path.split("?")[0] == "/api/profile":
                     code, res = profile_action(data)
                 else:

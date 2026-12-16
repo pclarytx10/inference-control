@@ -12,6 +12,8 @@ MAX_DEPTH = 5
 MIN_MODEL = 200 * 1024 * 1024          # smaller files are helpers, not models
 MIN_PROJECTOR = 1024 * 1024
 SPLIT = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
+HELPER_MODEL = re.compile(r"^trunk\d+|(^|[-_])ple([-_.]|$)|-mtp\.strata$", re.I)     # parts of a Strata model, never run alone
+OLD_COPY = re.compile(r"(^|[._-])(bak|backup|old|orig)([._-]|$)", re.I)                 # a saved copy of an engine, not an install
 EXT_KIND = {".gguf": "llama", ".rad": "radiance", ".strata": "strata"}
 BACKENDS = (("vulkan", "Vulkan"), ("hip", "HIP"), ("rocm", "HIP"), ("cuda", "CUDA"))
 
@@ -42,7 +44,7 @@ def find_binaries(roots, skip=()):
         for d, dirs, files in os.walk(root):
             depth = len(os.path.relpath(d, root).split(os.sep)) if d != root else 0
             dirs[:] = sorted(x for x in dirs if depth < MAX_DEPTH and not x.startswith(".") and x not in SKIP_DIRS
-                             and os.path.realpath(os.path.join(d, x)) not in skip)
+                             and not OLD_COPY.search(x) and os.path.realpath(os.path.join(d, x)) not in skip)
             for f in sorted(files):
                 p = os.path.join(d, f)
                 real = os.path.realpath(p)
@@ -126,7 +128,7 @@ def scan_models(model_dirs, min_model=MIN_MODEL, min_projector=MIN_PROJECTOR):
                     if size >= min_projector:
                         projectors.append(p)
                     continue
-                if f.lower().startswith(("mtp-", "draft-")):      # draft models run beside a model, never alone
+                if f.lower().startswith(("mtp-", "draft-")) or HELPER_MODEL.search(f):      # run beside a model, never alone
                     continue
                 m = SPLIT.match(f)
                 key = (root, m.group(1), int(m.group(3))) if m else (root, f, 1)
@@ -144,13 +146,13 @@ def slug(*parts):
     return s[:56].strip("-._") or "profile"
 
 
-def strata_config(root, model):
-    """An existing Strata config that already names this model. Its format belongs to Strata, so none is invented here."""
+def strata_config(root, parts):
+    """An existing Strata config that already names this model (any part of a split one: Strata may name a later part). Its format belongs to Strata, so none is invented here."""
     for f in sorted(glob.glob(os.path.join(glob.escape(root), "terminal", "strata*.json"))):
         try:
             with open(f) as fh:
                 args = json.load(fh).get("args", [])
-            if any(os.path.basename(str(a)) == os.path.basename(model) for a in args):
+            if {os.path.basename(str(a)) for a in args} & {os.path.basename(p) for p in parts}:
                 return f
         except (OSError, ValueError, AttributeError, TypeError):
             pass
@@ -195,7 +197,7 @@ def build_profile(name, eng, model, projectors, port, pd):
             p["env"]["RADIANCE_HOME"] = home
         p["strict_port"] = True
     else:
-        cfg = strata_config(e["path"], model["path"])
+        cfg = strata_config(e["path"], model["parts"])
         if not cfg:
             return None, "no Strata config names this model; create one, then write the profile by hand"
         term = os.path.join(e["path"], "terminal")
@@ -264,6 +266,91 @@ def covered(profiles, eng, model):
     return None
 
 
+def compatible(engines, model):
+    """Engines that can run this model, newest build first. Strata needs a config that already names the model."""
+    def build(eng):
+        m = re.search(r"build (\d+)", eng["version"])
+        return int(m.group(1)) if m else 0
+    out = []
+    for eng in engines:
+        if eng["entry"]["kind"] == "strata":
+            if strata_config(eng["entry"]["path"], model["parts"]):
+                out.append(eng)
+        elif eng["entry"]["kind"] == model["kind"]:
+            out.append(eng)
+    return sorted(out, key=build, reverse=True)
+
+
+def found(cfg, min_model, min_projector):
+    engines = detect_engines(cfg)
+    models, projectors = scan_models(cfg["model_dirs"], min_model, min_projector)
+    return engines, [m for m in models if not m["missing"]], projectors
+
+
+def choices(min_model=MIN_MODEL, min_projector=MIN_PROJECTOR):
+    """What a new profile can be made from: each engine with the models it can run."""
+    engines, models, _ = found(boxconfig.load(), min_model, min_projector)
+    out = []
+    for eng in engines:
+        ok = [{"name": m["name"], "path": m["path"]} for m in models if compatible([eng], m)]
+        out.append({"name": eng["entry"]["name"], "kind": eng["entry"]["kind"], "models": ok})
+    return {"engines": out}
+
+
+def new_profile(pd, name, engine, model_path, problems, min_model=MIN_MODEL, min_projector=MIN_PROJECTOR):
+    """Write one profile for an engine and model that detection found. Nothing from the request reaches the command."""
+    cfg = boxconfig.load()
+    engines, models, projectors = found(cfg, min_model, min_projector)
+    eng = next((e for e in engines if e["entry"]["name"] == engine), None)
+    model = next((m for m in models if m["path"] == model_path), None)
+    if not eng or not model or not compatible([eng], model):
+        raise SystemExit("choose an engine and a model it can run from the list")
+    p, create = build_profile(name, eng, model, projectors, cfg["port"], pd)
+    if p is None:
+        raise SystemExit(create)
+    p["title"] = f"{name}: {p['title']}"
+    p["notes"] = p["notes"].replace("Generated by detect", "Created")
+    bad = problems(dict(p, files=[f for f in p["files"] if f not in create]))
+    if bad:
+        raise SystemExit("; ".join(bad))
+    for dest, content in create.items():
+        if not create_file(dest, content):
+            raise SystemExit(f"{dest} already exists")
+    if not create_file(f"{pd}/{name}.json", json.dumps(p, indent=1) + "\n"):
+        raise SystemExit(f"{name} already exists")
+
+
+def add_engines():
+    """Append engines that are installed but not in the config file. Existing entries and other keys are kept; a .bak is left."""
+    path = boxconfig.path()
+    if not os.path.exists(path):
+        raise SystemExit(f"no config file at {path}: run `detect --write` first")
+    cfg = boxconfig.load()
+    with open(path) as fh:
+        old = fh.read()
+    raw = json.loads(old)
+    engines = list(cfg["engines"])
+    have = {(boxconfig.ex(e["path"]), e["match"]) for e in engines}
+    names, added = {e["name"] for e in engines}, []
+    for eng in detect_engines(cfg):
+        e = eng["entry"]
+        if (e["path"], e["match"]) in have:
+            continue
+        if e["name"] in names:
+            e["name"] += f" [{os.path.basename(e['path'])}]"
+        if e["name"] in names:
+            continue
+        names.add(e["name"])
+        added.append(dict(name=e["name"], **{k: v for k, v in e.items() if k != "name"}))
+    if added:
+        raw["engines"] = raw.get("engines", engines) + added
+        with open(path + ".bak", "w") as fh:
+            fh.write(old)
+        with open(path, "w") as fh:
+            fh.write(json.dumps(raw, indent=1) + "\n")
+    return {"config_path": path, "added": [e["name"] for e in added]}
+
+
 def existing_profiles(pd):
     out = {}
     for f in sorted(glob.glob(os.path.join(glob.escape(pd), "*.json"))):
@@ -326,31 +413,37 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
             p["notes"] += f" Serves on port {p['port']}, not the box's usual {cfg['port']}."
             ports.append(p["port"])
         proposed[name] = {"profile": p, "create": {}, "problems": problems(p), "unit": u["unit"], "unit_active": u["active"]}
-    for model in models:
+    note = None
+    if units:
+        note = "This box has engine services, so no profile was made from model files. Create more with New profile on the page."
+    for model in [] if units else models:
         if model["missing"]:
             skipped.append({"model": model["path"], "reason": f"{model['missing']} split part(s) missing"})
             continue
-        for eng in engines:
-            if eng["entry"]["kind"] != model["kind"]:
-                continue
-            old = covered(have, eng, model)
-            if old:
-                skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": f"profile {old} already covers it"})
-                continue
-            base = slug(model["name"], os.path.basename(eng["entry"]["match"]) if model["kind"] == "llama" else model["kind"])
-            name = free(base)
-            p, extra = build_profile(name, eng, model, projectors, cfg["port"], pd)
-            if p is None:
-                skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": extra})
-                continue
-            taken.add(name)
-            bad = problems(dict(p, files=[f for f in p["files"] if f not in extra]))    # as `check`, minus files not written yet
-            proposed[name] = {"profile": p, "create": extra, "problems": bad}
+        usable = compatible(engines, model)
+        if not usable:
+            if model["kind"] == "strata" and any(e["entry"]["kind"] == "strata" for e in engines):
+                skipped.append({"model": model["path"], "reason": "no Strata config names this model; create one, then make the profile"})
+            continue
+        old = next((n for n in (covered(have, e, model) for e in usable) if n), None)
+        if old:
+            skipped.append({"model": model["path"], "reason": f"profile {old} already covers it"})
+            continue
+        eng = usable[0]                                     # one per model; other engines through New profile
+        base = slug(model["name"], os.path.basename(eng["entry"]["match"]) if eng["entry"]["kind"] == "llama" else eng["entry"]["kind"])
+        name = free(base)
+        p, extra = build_profile(name, eng, model, projectors, cfg["port"], pd)
+        if p is None:
+            skipped.append({"model": model["path"], "engine": eng["entry"]["name"], "reason": extra})
+            continue
+        taken.add(name)
+        bad = problems(dict(p, files=[f for f in p["files"] if f not in extra]))    # as `check`, minus files not written yet
+        proposed[name] = {"profile": p, "create": extra, "problems": bad}
 
     new_cfg = {k: cfg[k] for k in ("model_dirs", "search_roots", "port", "extra_ports", "page_port", "gpu_pci", "gpus")}
     new_cfg["extra_ports"] = list(dict.fromkeys(new_cfg["extra_ports"] + ports))
     new_cfg = dict(engines=[dict(name=e["entry"]["name"], **{k: v for k, v in e["entry"].items() if k != "name"}) for e in engines], **new_cfg)
-    result = {"config_path": boxconfig.path(), "config": new_cfg, "moves": moves, "profiles": proposed, "skipped": skipped, "written": [], "not_written": []}
+    result = {"config_path": boxconfig.path(), "config": new_cfg, "moves": moves, "profiles": proposed, "skipped": skipped, "note": note, "written": [], "not_written": []}
     if not write:
         return result
 
