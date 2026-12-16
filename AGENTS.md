@@ -19,8 +19,8 @@ Collect these facts, run only inspection commands, and report them to the human 
 | Question | How to find out |
 |---|---|
 | OS, systemd, Python 3 | `uname -a`, `systemctl --version`, `python3 --version` |
-| GPU vendor/model, PCI address | `lspci`, `ls /sys/bus/pci/devices/*/vendor` (`0x1002` = AMD) |
-| Power control available? | `ls /sys/bus/pci/devices/<addr>/hwmon/hwmon*/power1_cap` exists. **If not, power control is unavailable: skip the power parts and say so** |
+| GPU vendor/model, PCI address | `lspci`, `ls /sys/bus/pci/devices/*/vendor` (`0x1002` = AMD, `0x10de` = NVIDIA). There may be several |
+| Power control available? | AMD: `ls /sys/bus/pci/devices/<addr>/hwmon/hwmon*/power1_cap` exists. NVIDIA: `nvidia-smi --query-gpu=pci.bus_id,power.min_limit,power.max_limit --format=csv` shows numbers. **If not, power control is unavailable: skip the power parts and say so** |
 | What uses the GPU now | `systemctl list-units --type=service --state=running`, `ps -eo args | grep -iE "llama|radiance|strata|vllm"`, `nvidia-smi`/`rocm-smi` |
 | Is anything serving on 8081 | `ss -ltnp \| grep 8081` |
 | Engines installed, paths, versions | look for each engine's binary and run its `--version` |
@@ -39,7 +39,7 @@ git clone <repo-url> ~/inference-control && cd ~/inference-control
 sudo scripts/install.sh            # no --enable yet
 ```
 
-`install.sh` detects the GPU, installs for the invoking user, writes the units, the power helper and two narrow sudoers rules, copies the example profiles only if absent, and starts nothing. Use `--user NAME` or `--gpu-pci ADDR` if detection is wrong. Re-running is safe: it never overwrites profiles, the login, tokens or a running model.
+`install.sh` detects every GPU, installs for the invoking user, writes the units, the power helper and two narrow sudoers rules, copies the example profiles only if absent, and starts nothing. Use `--user NAME` if the user is wrong, and `--gpu-pci ADDR` (one card) or `gpus` in the config (several) if the cards are wrong. `python3 inference/gpus.py list` shows what would be picked. After an update, restart the page: `systemctl --user restart engine-status`. Re-running is safe: it never overwrites profiles, the login, tokens or a running model.
 
 After it finishes, verify (read-only):
 
@@ -82,7 +82,7 @@ Fix every `FAIL` (missing program, missing folder, missing model file) before co
 ## 4. Turn it on [ASK, and ask separately for each]
 
 1. **Page:** `systemctl --user enable --now engine-status` (as the user), or `sudo scripts/install.sh --enable`. Needs a login first: the human runs `python3 ~/status-page/server.py --set-password`. Until a password exists the page refuses everything (503); that is correct.
-2. **Power limit service** (if power control exists): `sudo systemctl enable --now gpu-power-limit`. It applies `/etc/gpu-power-limit.conf` (watts, default 250 if missing) at boot. Check the value is inside the card's own range (`power1_cap_min`/`_max`) and ask the human what they want; do not pick a number.
+2. **Power limit service** (if power control exists): `sudo systemctl enable --now gpu-power-limit`. It applies `/etc/gpu-power-limit.d/<pci>` (watts, one file per card; the installer fills in each card's current limit) at boot. Check each value is inside that card's own range and ask the human what they want; do not pick a number. On NVIDIA it also turns on persistence mode.
 3. **Inference service:** this stops whatever else uses the GPU. State exactly what will stop and for how long, get a yes, then `sudo systemctl enable --now inference`. Put the old service's settings into a profile first so it can be switched back to.
 
 ## 5. Verify
@@ -92,7 +92,7 @@ Do all of these and report each result:
 - `systemctl is-active inference engine-status` and `systemctl is-enabled inference` (should survive a reboot).
 - The model answers: `curl -s localhost:8081/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"<id from /v1/models>","messages":[{"role":"user","content":"What is 17*23? Number only."}],"max_tokens":400}'` returns 391. Use a generous `max_tokens`: reasoning models spend tokens thinking first.
 - Page: `/login` gives 200; `/api/status` and `/mcp` without credentials give 401.
-- Power: `cat .../power1_cap` equals the saved limit.
+- Power, for every card: the current limit (`cat .../power1_cap`, or `nvidia-smi --query-gpu=pci.bus_id,power.limit --format=csv`) equals the saved one.
 - MCP: with a token the human created, `tools/list` and `get_status` work, and a `read` token is refused the control tools.
 - Profile switch round trip **[ASK]**: switch to another profile and back, confirming health each time. This takes the model offline for about a minute or two.
 - Reboot test **[ASK]**: the one that really proves boot order (power limit applied before the engine starts, port free, service enabled).
@@ -108,16 +108,16 @@ The page is plain HTTP. For anything beyond a trusted LAN, put TLS in front. Wit
 - **Background wait "finishes" while a sudo prompt is still waiting.** A timeout is not success. Re-check the real state before reporting.
 - **Output cut off or empty answers.** Reasoning models spend the token budget thinking; raise `max_tokens` before calling the model broken.
 - **A token printed in a terminal is in that terminal's scrollback.** Treat it as exposed if the terminal is shared or recorded; revoke with `--revoke-token NAME` and make a new one.
-- **Power helper rejects a value.** It accepts only whole numbers inside the card's own range and writes `/etc/gpu-power-limit.conf` on success.
+- **Power helper rejects a value.** It accepts only whole numbers inside the card's own range and writes `/etc/gpu-power-limit.d/<pci>` on success.
 
 Logs: `journalctl -u inference -n 50`, `~/inference-profiles/switch.log` (switch history), `~/status-page/mcp-audit.log` (every control call: time, token name, tool, arguments, result), `journalctl -t gpu-power-set`.
 
 ## Undo
 
 - Stop the page: `systemctl --user disable --now engine-status`.
-- Stop managing power (restores the card's default limit): `sudo systemctl disable --now gpu-power-limit`.
+- Stop managing power (restores each card's default limit): `sudo systemctl disable --now gpu-power-limit`.
 - Stop the inference service: `sudo systemctl disable --now inference`, then restore whatever it replaced from the notes you kept in step 1.
-- Remove the helper and rules: `/usr/local/sbin/gpu-power-set`, `/etc/sudoers.d/gpu-power-set`, `/etc/sudoers.d/inference`, `/etc/systemd/system/inference.service`, `/etc/systemd/system/gpu-power-limit.service`.
+- Remove the helper and rules: `/usr/local/sbin/gpu-power-set`, `/etc/sudoers.d/gpu-power-set`, `/etc/sudoers.d/inference`, `/etc/systemd/system/inference.service`, `/etc/systemd/system/gpu-power-limit.service`, `/etc/gpu-power-limit.d/`.
 
 ## Report when done
 

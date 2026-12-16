@@ -1,6 +1,6 @@
 # inference-control
 
-Per-server control for a GPU inference box: one service that runs whichever engine **profile** is active, a web page to see and change what is running, GPU power-limit control, and an **MCP endpoint** so an agent can do the same with typed, validated tools instead of a shell.
+Per-server control for a GPU inference box: one service that runs whichever engine **profile** is active, a web page to see and change what is running, GPU power-limit control (one or several GPUs, AMD or NVIDIA), and an **MCP endpoint** so an agent can do the same with typed, validated tools instead of a shell.
 
 Status: built and in daily use on one box (a single AMD Radeon AI PRO R9700 serving Inkling, Qwen 3.8 27B and Qwen 4 through Strata, llama.cpp and Radiance). It is a personal infrastructure project published as-is; the built-in engine list and example profiles are the author's. For another machine, `launcher.py detect` proposes a config file and profiles from what is installed (see [Config and detection](#config-and-detection)); an AI agent following [AGENTS.md](AGENTS.md) reviews them with you, asking before anything privileged. Without an agent, review them by hand.
 
@@ -32,11 +32,12 @@ What that means for the design:
 | `inference/launcher.py` | The profile engine: `list`, `check`, `copy`, `set`, `revert`, `delete`, `switch`, `run`. Runs engines from saved profiles; validates every edit |
 | `inference/catalog.py` | The whitelist of settings each engine kind lets a profile change, with types and limits (llama.cpp 39, Radiance 36, Strata 15). Checked against each engine's own `--help` |
 | `inference/profiles/` | Example profiles (Strata, llama.cpp, Radiance). These are the author's; replace them with yours |
-| `inference/boxconfig.py` | The per-box config file: engines, model folders, ports, GPU |
+| `inference/boxconfig.py` | The per-box config file: engines, model folders, ports, GPUs |
+| `inference/gpus.py` | Finds and reads the GPUs: AMD from sysfs, NVIDIA through `nvidia-smi` |
 | `inference/detect.py`, `inference/consolidate.py` | `launcher.py detect`: proposes config and profiles, and moves stray model files into the model folders |
 | `tests/` | Unit tests: `python3 -m unittest discover tests` |
 | `inference/inference.service` | The one systemd unit that runs the active profile |
-| `gpu-power/` | Root helper and boot unit for the GPU power limit (AMD, via the `power1_cap` hwmon file) |
+| `gpu-power/` | Root helper and boot unit for the GPU power limits (AMD via the `power1_cap` hwmon file, NVIDIA via `nvidia-smi -pl`) |
 | `scripts/install.sh` | Installer |
 | `AGENTS.md` | Procedure and hard stops for an AI agent that deploys or operates this on a box (`CLAUDE.md` points to it) |
 | `docs/first-deployment.md` | The operating log of the first deployment: benchmark results, tests, what was removed |
@@ -45,14 +46,14 @@ What that means for the design:
 
 Installing with an AI agent? Give it [AGENTS.md](AGENTS.md); it covers the interview, install order, verification and where it must stop and ask you.
 
-Needs Linux with systemd, Python 3, and an AMD GPU if you want the power control. Run on the box, from the repo root:
+Needs Linux with systemd, Python 3, and an AMD or NVIDIA GPU if you want the power control. Run on the box, from the repo root:
 
 ```bash
 sudo scripts/install.sh --enable          # or without --enable to install only
 python3 ~/status-page/server.py --set-password
 ```
 
-The installer copies files to the invoking user's home, installs the units, a root helper for the power limit, and two narrow sudoers rules (set power in whole watts inside the card's own range; start/stop/restart/reset-failed of `inference.service`). It never overwrites existing profiles and does not enable `inference.service`: edit `~/inference-profiles/*.json` for your engines and models first, run `python3 ~/inference/launcher.py check`, then `sudo systemctl enable --now inference`.
+The installer copies files to the invoking user's home, installs the units, a root helper for the power limit, and two narrow sudoers rules (set power on the listed cards in whole watts inside each card's own range; start/stop/restart/reset-failed of `inference.service`). It never overwrites existing profiles and does not enable `inference.service`: edit `~/inference-profiles/*.json` for your engines and models first, run `python3 ~/inference/launcher.py check`, then `sudo systemctl enable --now inference`.
 
 To update a box later: `git pull`, then `sudo scripts/install.sh` again, then `systemctl --user restart engine-status` to load the new page code. The installer rewrites code, units and sudoers rules from the repo but leaves your profiles, login, tokens and the running model alone; `inference.service` keeps running until you restart or switch it.
 
@@ -67,6 +68,7 @@ What differs between boxes is in `~/.config/inference-control/config.json` (or `
 | `search_roots` | Where `detect` looks (default: home, `/opt`, `/usr/local`) |
 | `port`, `page_port`, `extra_ports` | Port profiles serve on (8081), page port (8090), other ports asked for `/v1/models` |
 | `gpu_pci` | PCI address, or null to autodetect. Re-run the installer after changing it: the power helper is written at install time |
+| `gpus` | List of PCI addresses to show and control, in this order, or null: `gpu_pci` if set, else every AMD card with a power cap and every NVIDIA card. Re-run the installer after changing it |
 
 Restart the page after editing: `systemctl --user restart engine-status`.
 
@@ -102,10 +104,10 @@ claude mcp add --transport http mybox https://<box>/mcp --header "Authorization:
 
 | Tool | Scope | What it does |
 |---|---|---|
-| `get_status` | read | GPU power, limit, temperatures, fan, memory, what is serving, active profile, health, switch state |
+| `get_status` | read | Power, limit, temperatures, fan and memory of every GPU; what is serving, active profile, health, switch state |
 | `list_engines`, `list_models`, `list_profiles` | read | Installed engines, model files, profiles with problems (e.g. missing files) |
 | `get_profile` | read | One profile with every editable setting, its type, limits and current value |
-| `set_power_limit` | control | GPU power limit in watts, within the card's own range; kept across reboots |
+| `set_power_limit` | control | One GPU's power limit in watts, within that card's own range; `gpu` (PCI address) is required when there are several; kept across reboots |
 | `switch_profile` | control | Make a profile active (the serving model goes offline for about a minute or two). `restart=true` applies edits to the active profile |
 | `copy_profile`, `edit_profile`, `undo_profile_edit`, `delete_profile` | control | Manage profiles; built-ins and the active profile cannot be deleted |
 
@@ -122,11 +124,15 @@ Every control call is appended to `~/status-page/mcp-audit.log` with the token n
 - An agent cannot run commands, set a power value outside the card's range, or change anything not in `catalog.py`. Host, port, API keys and TLS files are deliberately not editable.
 - `auth.json`, `tokens.json` and the audit log are runtime files and are in `.gitignore`.
 
+## Several GPUs
+
+With two or more GPUs the page has two tabs. **Overview** has what is running, profiles, the four graphs (one line per GPU), engines, models and services. **Power & temperatures** has the power and temperature readings and a power control for each GPU. GPU busy % is only shown on a single-GPU box.
+
 ## Known limits
 
-- Power control reads and writes the AMD `hwmon` interface; other GPUs need a different helper.
+- GPUs: AMD (the `hwmon` interface) and NVIDIA (`nvidia-smi`). Other vendors are not shown. Multi-GPU and NVIDIA support has only been tested against simulated hardware.
 - Detection knows llama.cpp, Radiance and Strata only. It cannot write a new Strata engine config.
-- Only one profile runs at a time, on one GPU, on port 8081.
+- Only one profile runs at a time, on port 8081. An engine may spread its model over several GPUs (set in the profile); running a separate model on each GPU is not supported.
 
 ## License
 

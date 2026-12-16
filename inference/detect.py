@@ -277,7 +277,7 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
             bad = problems(dict(p, files=[f for f in p["files"] if f not in extra]))    # as `check`, minus files not written yet
             proposed[name] = {"profile": p, "create": extra, "problems": bad}
 
-    new_cfg = {k: cfg[k] for k in ("model_dirs", "search_roots", "port", "extra_ports", "page_port", "gpu_pci")}
+    new_cfg = {k: cfg[k] for k in ("model_dirs", "search_roots", "port", "extra_ports", "page_port", "gpu_pci", "gpus")}
     new_cfg = dict(engines=[dict(name=e["entry"]["name"], **{k: v for k, v in e["entry"].items() if k != "name"}) for e in engines], **new_cfg)
     result = {"config_path": boxconfig.path(), "config": new_cfg, "moves": moves, "profiles": proposed, "skipped": skipped, "written": [], "not_written": []}
     if not write:

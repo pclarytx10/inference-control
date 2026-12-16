@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Status page, control page and MCP endpoint for one inference box: installed engines and versions, model files, what is running, GPU power and
-thermals, profile switching, power limit.
+thermals of every GPU, profile switching, power limits.
 Standard library only; runs as an ordinary user (no root). Reads file names/sizes and sysfs; the one thing it can change is the
-GPU power limit, through the root helper /usr/local/sbin/gpu-power-set (sudoers allows only that script with a 3-digit number).
+GPU power limits, through the root helper /usr/local/sbin/gpu-power-set (sudoers allows only that script, a listed card and a number).
   python3 server.py [--port 8090]      ->  http://<host>:8090/   (JSON at /api/status; port from page_port in the config)
-Engines, model folders, ports and GPU come from the config file read by inference/boxconfig.py.
+Engines, model folders, ports and GPUs come from the config file read by inference/boxconfig.py.
 Deliberately skips /opt/models/hf (holds tokens)."""
 import argparse, getpass, glob, hashlib, hmac, json, os, re, secrets, subprocess, sys, threading, time
 from collections import deque
@@ -15,25 +15,13 @@ from urllib.request import urlopen
 HOME = os.path.expanduser("~")
 # ../inference relative to this file: the repo checkout, and ~/inference once installed
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "inference"))
-import boxconfig
+import boxconfig, gpus
 CONFIG = boxconfig.load()
 
 
-def _find_gpu():
-    """The GPU whose power and temperatures are shown: gpu_pci in the config, else $STATUS_GPU_PCI, else the first AMD card with a power cap."""
-    pci = CONFIG["gpu_pci"] or os.environ.get("STATUS_GPU_PCI")
-    if pci:
-        return "/sys/bus/pci/devices/" + pci
-    for d in sorted(glob.glob("/sys/bus/pci/devices/*")):
-        try:
-            if open(d + "/vendor").read().strip() == "0x1002" and glob.glob(d + "/hwmon/hwmon*/power1_cap"):
-                return d
-        except OSError:
-            pass
-    return "/sys/bus/pci/devices/0000:03:00.0"
+WANTED = gpus.wanted(CONFIG, os.environ.get("STATUS_GPU_PCI"))
 
 
-GPU = _find_gpu()
 CPU_HWMON = next((h for h in glob.glob("/sys/class/hwmon/hwmon*") if open(h + "/name").read().strip() == "k10temp"), None)
 
 # name, directory, how to read the version, and the string that identifies it in the process list
@@ -44,7 +32,8 @@ PORT = CONFIG["port"]
 PORTS = [PORT] + [p for p in CONFIG["extra_ports"] if p != PORT]  # inference ports worth asking for /v1/models
 
 _cache = {"engines": None, "t": 0, "models": None, "mt": 0}
-_hist = deque(maxlen=600)  # one sample / second -> last 10 min (sent to the page in 4 s buckets)
+_hist = deque(maxlen=600)  # first GPU and system RAM: one sample / second -> last 10 min (sent to the page in 4 s buckets)
+_ghist = {}                # PCI address -> the same, per GPU
 _lock = threading.Lock()
 
 
@@ -139,25 +128,18 @@ def running():
     return procs, served
 
 
-def gpu():
-    hw = next(iter(glob.glob(GPU + "/hwmon/hwmon*")), None)
-    if not hw:
-        return {}
-    busy = num(GPU + "/gpu_busy_percent")
-    vu, vt = num(GPU + "/mem_info_vram_used", 1048576), num(GPU + "/mem_info_vram_total", 1048576)
-    d = {
-        "cap_w": num(hw + "/power1_cap", 1e6), "cap_default_w": num(hw + "/power1_cap_default", 1e6),
-        "cap_min_w": num(hw + "/power1_cap_min", 1e6), "cap_max_w": num(hw + "/power1_cap_max", 1e6),
-        "power_w": num(hw + "/power1_average", 1e6),
-        "edge_c": num(hw + "/temp1_input", 1000), "junction_c": num(hw + "/temp2_input", 1000), "mem_c": num(hw + "/temp3_input", 1000),
-        "edge_crit": num(hw + "/temp1_crit", 1000), "junction_crit": num(hw + "/temp2_crit", 1000), "mem_crit": num(hw + "/temp3_crit", 1000),
-        "fan_rpm": num(hw + "/fan1_input"), "fan_max": num(hw + "/fan1_max"),
-        "sclk_mhz": num(hw + "/freq1_input", 1e6), "mclk_mhz": num(hw + "/freq2_input", 1e6),
-        "busy_pct": busy, "vram_used_mib": vu, "vram_total_mib": vt,
-        "cpu_c": num(CPU_HWMON + "/temp1_input", 1000) if CPU_HWMON else None,
-        "name": "Radeon AI PRO R9700 (PCI " + GPU.rsplit("/", 1)[1] + ")",
-    }
-    return d
+def cpu_temp():
+    return gpus.num(CPU_HWMON + "/temp1_input", 1000) if CPU_HWMON else None
+
+
+def all_gpus(max_age=1.0):
+    return gpus.read(WANTED, max_age)
+
+
+def gpu(cards=None):
+    """The first GPU (the only one on most boxes), with the CPU temperature the single-GPU view shows beside it."""
+    cards = all_gpus() if cards is None else cards
+    return dict(cards[0], cpu_c=cpu_temp()) if cards else {}
 
 
 def units():
@@ -175,14 +157,20 @@ def ram():
         return None, None
 
 
+def _sample(g, t):
+    return {"t": t, **{k: g.get(k) for k in ("power_w", "junction_c", "mem_c", "fan_rpm", "busy_pct", "sclk_mhz", "mclk_mhz", "cap_w")},
+            "vram_gib": round(g["vram_used_mib"] / 1024, 1) if g.get("vram_used_mib") is not None else None}
+
+
 def sampler():
     while True:
-        g = gpu()
+        cards = all_gpus()
         used, total = ram()
+        t = int(time.time())
         with _lock:
-            _hist.append({"t": int(time.time()), **{k: g.get(k) for k in ("power_w", "junction_c", "mem_c", "fan_rpm", "busy_pct", "sclk_mhz", "mclk_mhz", "cap_w")},
-                          "vram_gib": round(g["vram_used_mib"] / 1024, 1) if g.get("vram_used_mib") is not None else None,
-                          "ram_gib": used})
+            _hist.append(dict(_sample(cards[0] if cards else {}, t), ram_gib=used))
+            for g in cards:
+                _ghist.setdefault(g["pci"], deque(maxlen=600)).append(_sample(g, t))
         time.sleep(1)
 
 
@@ -203,10 +191,15 @@ def bucketed(hist, n=4):
 
 def status():
     procs, served = running()
+    cards = all_gpus()
+    first = gpu(cards)
     with _lock:
         hist = list(_hist)
-    return {"host": os.uname().nodename, "time": time.strftime("%F %T"), "gpu": gpu(), "units": units(), "engines": engine_versions(),
-            "running": procs, "served": served, "inference": inference(), "models": model_files(), "history": bucketed(hist), "vram_total_gib": round((gpu().get("vram_total_mib") or 0) / 1024, 1), "ram_total_gib": ram()[1]}
+        ghist = {g["pci"]: list(_ghist.get(g["pci"], ())) for g in cards}
+    return {"host": os.uname().nodename, "time": time.strftime("%F %T"), "gpu": first, "gpus": cards, "cpu_c": cpu_temp(), "units": units(),
+            "engines": engine_versions(), "running": procs, "served": served, "inference": inference(), "models": model_files(),
+            "history": bucketed(hist), "gpu_history": {k: bucketed(v) for k, v in ghist.items()},
+            "vram_total_gib": round((first.get("vram_total_mib") or 0) / 1024, 1), "ram_total_gib": ram()[1]}
 
 
 AUTH_FILE = f"{HOME}/status-page/auth.json"
@@ -323,24 +316,36 @@ def profile_action(data):
     return (200, {"ok": True}) if r.returncode == 0 else (400, {"ok": False, "error": msg[-1] if msg else "failed"})
 
 
-_last_set = [0.0]
+_last_set = {}   # PCI address -> time of the last change
+POWER_HELPER = "/usr/local/sbin/gpu-power-set"
 
 
-def set_power(watts):
+def set_power(watts, pci=None):
+    """pci names the card; it may be left out only when there is one. Only addresses of detected cards reach the helper."""
+    cards = all_gpus()
+    if pci is None and len(cards) == 1:
+        pci = cards[0]["pci"]
+    g = next((c for c in cards if c["pci"] == pci), None)
+    if not g:
+        have = ", ".join(c["pci"] for c in cards) or "none found"
+        return 400, {"ok": False, "error": ("unknown GPU" if pci else "say which GPU") + f" (have: {have})"}
+    lo, hi = g.get("cap_min_w"), g.get("cap_max_w")
+    if lo is None or hi is None:
+        return 400, {"ok": False, "error": "this GPU has no power control"}
+    if not isinstance(watts, int) or isinstance(watts, bool) or not lo <= watts <= hi:
+        return 400, {"ok": False, "error": f"choose {lo:.0f}-{hi:.0f} W"}
     with _lock:
-        if time.time() - _last_set[0] < 3:
+        if time.time() - _last_set.get(pci, 0) < 3:
             return 429, {"ok": False, "error": "wait a few seconds between changes"}
-        _last_set[0] = time.time()
-    g = gpu()
-    if not isinstance(watts, int) or not (g.get("cap_min_w") <= watts <= g.get("cap_max_w")):
-        return 400, {"ok": False, "error": f"choose {g.get('cap_min_w'):.0f}-{g.get('cap_max_w'):.0f} W"}
-    p = subprocess.run(["sudo", "-n", "/usr/local/sbin/gpu-power-set", str(watts)], capture_output=True, text=True, timeout=15)
+        _last_set[pci] = time.time()
+    p = subprocess.run(["sudo", "-n", POWER_HELPER, pci, str(watts)], capture_output=True, text=True, timeout=30)
     msg = (p.stdout + p.stderr).strip()
     if p.returncode != 0:
         if "password is required" in msg or "not allowed" in msg:
-            msg = "power helper is not installed on the box"
+            msg = "power helper is not installed for this GPU: run the installer again"
         return 500, {"ok": False, "error": msg or "failed"}
-    return 200, {"ok": True, "cap_w": gpu().get("cap_w")}
+    now = next((c for c in all_gpus(max_age=0) if c["pci"] == pci), {})
+    return 200, {"ok": True, "gpu": pci, "cap_w": now.get("cap_w")}
 
 
 PAGE = r"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
@@ -359,25 +364,25 @@ button{font:inherit;padding:4px 12px;border-radius:8px;border:1px solid var(--li
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);padding:16px 18px;min-width:340px}dialog::backdrop{background:#0008}
 dialog label{display:block;margin:8px 0 2px;font-size:12px;color:var(--mut)}dialog input,dialog select{width:100%;font:inherit;padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
 svg{width:100%;height:60px;display:block}
-.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px}.charts svg{height:90px;margin-top:6px}@media(max-width:800px){.charts{grid-template-columns:1fr}}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:10px}.charts svg{height:90px;margin-top:6px}nav{display:flex;gap:6px;margin-top:16px;border-bottom:1px solid var(--line);padding-bottom:8px}nav button[aria-selected=true]{border-color:var(--acc);color:var(--acc);font-weight:600}[hidden]{display:none!important}.key{display:inline-block;margin-right:12px;white-space:nowrap}@media(max-width:800px){.charts{grid-template-columns:1fr}}.warn{color:var(--warn)}.bad{color:var(--bad)}
 </style><main>
 <form method=post action=/logout style="float:right"><button style="font-size:12px">Log out</button></form><h1 id=host>…</h1><div class=sub id=sub>loading…</div>
-<h2>Running now</h2><table id=run></table>
+<nav id=tabs role=tablist hidden><button role=tab data-tab=overview>Overview</button><button role=tab data-tab=power>Power &amp; temperatures</button></nav>
+<div id=tab-overview><h2>Running now</h2><table id=run></table>
 <dialog id=dlg><form method=dialog id=dform></form></dialog>
 <h2>Profiles</h2><div id=pnote class=sub></div><table id=prof></table>
-<h2>GPU</h2>
+<h2 id=gpuhead>GPU</h2>
+<div id=legend class=sub style="margin-bottom:8px" hidden></div>
 <div class=charts>
 <div class=card><div class=k id=phead>Last 10 min: power draw</div><svg id=pchart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
-<div class=card><div class=k>Last 10 min: junction °C (red), memory °C (orange)</div><svg id=chart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
+<div class=card><div class=k id=thead>Last 10 min: junction °C (red), memory °C (orange)</div><svg id=chart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
 <div class=card><div class=k id=mhead>Last 10 min: memory use</div><svg id=mchart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
 <div class=card><div class=k id=chead>Last 10 min: clock speeds</div><svg id=cchart viewBox="0 0 600 60" preserveAspectRatio=none></svg></div>
 </div>
-<div class=grid id=gpu></div>
-<div class=card style="margin-top:10px" id=pwr><div class=k>Set power limit — takes effect immediately and is kept after a reboot</div>
-<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px"><input type=range id=pw step=5 style="flex:1;min-width:200px"><b id=pwv class=v style="min-width:90px"></b>
-<span id=pwb></span><button id=pwa>Apply</button></div><div id=pwm class=sub style="margin-top:6px"></div></div><h2>Engines</h2><table id=eng></table>
+<div id=single><div class=grid id=gpu></div><div id=pwr></div></div><h2>Engines</h2><table id=eng></table>
 <h2>Models on disk</h2><table id=mod></table>
-<h2>Services</h2><div id=units></div>
+<h2>Services</h2><div id=units></div></div>
+<div id=tab-power hidden><div id=cards></div><h2>CPU</h2><div class=grid id=cpu></div></div>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -386,18 +391,73 @@ function row(tb,cells,head){const tr=el('tr');cells.forEach(c=>{const x=el(head?
 function tile(k,v,u,frac,cls){const c=el('div',null,'card');c.appendChild(el('div',k,'k'));const x=el('div',null,'v '+(cls||''));x.append(v==null?'–':v);if(u)x.appendChild(el('small',' '+u));c.appendChild(x);if(frac!=null){const b=el('div',null,'bar'),i=el('i');i.style.width=Math.min(100,Math.max(0,frac*100))+'%';b.appendChild(i);c.appendChild(b)}return c}
 function tcls(v,crit){return v==null||!crit?'':v>=crit-8?'bad':v>=crit-20?'warn':''}
 function mlabel(h,s){const l=h.length?h[h.length-1]:{};return 'Last 10 min: GPU memory (blue) '+(l.vram_gib!=null?l.vram_gib+' / '+s.vram_total_gib+' GiB':'–')+', system RAM (orange) '+(l.ram_gib!=null?l.ram_gib+' / '+s.ram_total_gib+' GiB':'–')+' — each line scaled to its own total'}
-function line(h,key,lo,hi,col,dash){const pts=h.filter(p=>p[key]!=null);if(pts.length<2)return null;const p=document.createElementNS('http://www.w3.org/2000/svg','polyline');p.setAttribute('fill','none');p.setAttribute('stroke',col);p.setAttribute('stroke-width','1.6');if(dash)p.setAttribute('stroke-dasharray','5 4');p.setAttribute('vector-effect','non-scaling-stroke');p.setAttribute('points',pts.map((q,i)=>(i/(pts.length-1)*600).toFixed(1)+','+(58-(q[key]-lo)/(hi-lo)*56).toFixed(1)).join(' '));p.setAttributeNS(null,'class','l');return p}
-let pwInit=false;
-function initPower(g){
- const r=$('pw');r.min=g.cap_min_w;r.max=g.cap_max_w;r.value=g.cap_w;$('pwv').textContent=g.cap_w+' W';r.oninput=()=>{$('pwv').textContent=r.value+' W'};
- [g.cap_min_w,225,250,275,g.cap_default_w].filter((v,i,a)=>a.indexOf(v)===i).forEach(v=>{const b=el('button',v+(v===g.cap_default_w?' (stock)':''));b.style.marginRight='4px';b.onclick=()=>{r.value=v;r.oninput()};$('pwb').appendChild(b)});
- $('pwa').onclick=async()=>{const w=+r.value;if(w===g.cap_w&&!confirm('Already at '+w+' W. Apply anyway?'))return;
-  if(!confirm('Set the GPU power limit to '+w+' W? Inkling keeps running; the limit is also kept after reboot.'))return;
-  $('pwa').disabled=true;$('pwm').textContent='applying…';
-  try{const x=await fetch('api/power',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'status-page'},body:JSON.stringify({watts:w})});const j=await x.json();
-   $('pwm').textContent=j.ok?'Done: limit is now '+j.cap_w+' W.':'Not changed: '+j.error;$('pwm').className='sub '+(j.ok?'':'bad')}catch(e){$('pwm').textContent='Not changed: could not reach the server'}
-  $('pwa').disabled=false;load()};
- pwInit=true}
+function line(h,key,lo,hi,col,dash){const pts=(h||[]).filter(p=>p[key]!=null);if(pts.length<2)return null;const p=document.createElementNS('http://www.w3.org/2000/svg','polyline');p.setAttribute('fill','none');p.setAttribute('stroke',col);p.setAttribute('stroke-width','1.6');if(dash)p.setAttribute('stroke-dasharray',dash===2?'2 3':'5 4');p.setAttribute('vector-effect','non-scaling-stroke');p.setAttribute('points',pts.map((q,i)=>(i/(pts.length-1)*600).toFixed(1)+','+(58-(q[key]-lo)/(hi-lo)*56).toFixed(1)).join(' '));p.setAttributeNS(null,'class','l');return p}
+const COLORS=['#2b5fad','#dd8a2b','#2d9a5a','#a855c7','#c53030','#1aa0a8','#8a8a82','#d2527f'];
+function frac(a,b){return a!=null&&b?a/b:null}
+function gib(mib){return mib==null?null:Math.round(mib/102.4)/10}
+function capTile(g){return tile('Power limit',g.cap_w,g.cap_min_w==null?'W':'W (stock '+g.cap_default_w+', range '+g.cap_min_w+'–'+g.cap_max_w+')',frac(g.cap_w,g.cap_max_w),g.cap_w<g.cap_default_w?'warn':'')}
+function tempTile(k,v,crit){return tile(k,v,'°C'+(crit?' / '+crit:''),frac(v,crit),tcls(v,crit))}
+function fanTile(g){return g.fan_rpm!=null||g.fan_pct==null?tile('Fan',g.fan_rpm,'rpm',frac(g.fan_rpm,g.fan_max)):tile('Fan',g.fan_pct,'%',g.fan_pct/100)}
+function powerCard(g,multi){
+ const box=el('div',null,'card');box.style.marginTop='10px';
+ if(g.cap_min_w==null||g.cap_max_w==null){box.appendChild(el('div','This GPU does not offer power control.','k'));return box}
+ box.appendChild(el('div','Set power limit — takes effect immediately and is kept after a reboot','k'));
+ const bar=el('div');bar.style.cssText='display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px';
+ const r=el('input');r.type='range';r.step=5;r.style.cssText='flex:1;min-width:200px';r.min=g.cap_min_w;r.max=g.cap_max_w;r.value=g.cap_w;
+ r.setAttribute('aria-label','Power limit in watts for '+g.name+' '+g.pci);
+ const val=el('b',g.cap_w+' W','v');val.style.minWidth='90px';r.oninput=()=>{val.textContent=r.value+' W'};
+ const pre=el('span'),msg=el('div',null,'sub');msg.style.marginTop='6px';
+ [g.cap_min_w,225,250,275,g.cap_default_w,g.cap_max_w].filter((v,i,a)=>v!=null&&v>=g.cap_min_w&&v<=g.cap_max_w&&a.indexOf(v)===i).forEach(v=>{const b=el('button',v+(v===g.cap_default_w?' (stock)':''));b.style.marginRight='4px';b.onclick=()=>{r.value=v;r.oninput()};pre.appendChild(b)});
+ const apply=el('button','Apply');let cur=g.cap_w;
+ apply.onclick=async()=>{const w=+r.value,who=multi?'the power limit of GPU '+multi.i+' ('+g.pci+')':'the GPU power limit';if(w===cur&&!confirm('Already at '+w+' W. Apply anyway?'))return;
+  if(!confirm('Set '+who+' to '+w+' W? The running model keeps serving; the limit is also kept after reboot.'))return;
+  apply.disabled=true;msg.textContent='applying…';msg.className='sub';
+  try{const j=await post('api/power',{watts:w,gpu:g.pci});if(j.ok)cur=j.cap_w;
+   msg.textContent=j.ok?'Done: limit is now '+j.cap_w+' W.':'Not changed: '+j.error;msg.className='sub '+(j.ok?'':'bad')}catch(e){msg.textContent='Not changed: could not reach the server'}
+  apply.disabled=false;load()};
+ bar.append(r,val,pre,apply);box.append(bar,msg);return box}
+function renderSingle(s){
+ const g=s.gpu,G=$('gpu');G.replaceChildren();
+ if(g.pci&&$('pwr').dataset.pci!==g.pci){$('pwr').dataset.pci=g.pci;$('pwr').replaceChildren(powerCard(g))}
+ G.append(capTile(g),tempTile('Junction',g.junction_c,g.junction_crit),tempTile('Memory',g.mem_c,g.mem_crit),tempTile('Edge',g.edge_c,g.edge_crit),
+  fanTile(g),tile('GPU busy',g.busy_pct,'%',frac(g.busy_pct,100)),tile('VRAM',gib(g.vram_used_mib),'GiB / '+gib(g.vram_total_mib),frac(g.vram_used_mib,g.vram_total_mib)),
+  tile('Core clock',g.sclk_mhz,'MHz'),tile('Memory clock',g.mclk_mhz,'MHz'),tile('CPU',g.cpu_c,'°C'));
+ const amd=g.vendor==='amd',smax=amd?3600:g.sclk_max_mhz||3600,mmax=amd?1300:g.mclk_max_mhz||1300,pmax=g.cap_max_w||Math.max(1,...s.history.map(x=>x.power_w||0));
+ const pc=$('pchart');pc.replaceChildren();const lp=s.history.length?s.history[s.history.length-1]:{};
+ $('phead').textContent='Last 10 min: power draw (blue) '+(lp.power_w!=null?lp.power_w+' W':'–')+', limit (dashed) '+(g.cap_w!=null?g.cap_w+' W':'–')+' — scaled to 0–'+pmax+' W';
+ [line(s.history,'power_w',0,pmax,'#2b5fad'),line(s.history,'cap_w',0,pmax,'#8a8a82',1)].forEach(x=>x&&pc.appendChild(x));
+ const cc=$('cchart');cc.replaceChildren();
+ $('chead').textContent='Last 10 min: core clock (blue) '+(lp.sclk_mhz!=null?lp.sclk_mhz+' MHz':'–')+', memory clock (orange) '+(lp.mclk_mhz!=null?lp.mclk_mhz+' MHz':'–')+' — peak per 4 s; scaled to 0–'+smax+' and 0–'+mmax+' MHz';
+ [line(s.history,'sclk_mhz',0,smax,'#2b5fad'),line(s.history,'mclk_mhz',0,mmax,'#dd8a2b')].forEach(x=>x&&cc.appendChild(x));
+ const mc=$('mchart');mc.replaceChildren();$('mhead').textContent=mlabel(s.history,s);
+ [line(s.history,'vram_gib',0,s.vram_total_gib||32,'#2b5fad'),line(s.history,'ram_gib',0,s.ram_total_gib||64,'#dd8a2b')].forEach(x=>x&&mc.appendChild(x));
+ const c=$('chart');c.replaceChildren();[line(s.history,'junction_c',30,110,'#c53030'),line(s.history,'mem_c',30,110,'#dd8a2b')].forEach(x=>x&&c.appendChild(x))}
+function key(i,text){const k=el('span',null,'key'),d=el('b','● ');d.style.color=COLORS[i%COLORS.length];k.append(d,text);return k}
+function head(id,title,cards,value){const h=$(id);h.replaceChildren(el('div',title));cards.forEach((g,i)=>h.appendChild(key(i,'GPU '+i+' '+value(g))))}
+let cardIds='';
+function renderMulti(s){
+ const cards=s.gpus,H=g=>s.gpu_history[g.pci]||[],v=(x,u)=>x==null?'–':x+u;
+ const L=$('legend');L.replaceChildren();cards.forEach((g,i)=>L.appendChild(key(i,'GPU '+i+': '+g.name)));
+ const pmax=Math.max(1,...cards.map(g=>g.cap_max_w||0),...cards.flatMap(g=>H(g).map(x=>x.power_w||0)));
+ head('phead','Last 10 min: power draw (solid), limit (dashed) — 0–'+pmax+' W',cards,g=>v(g.power_w,' W'));
+ head('thead','Last 10 min: junction/core °C (solid), memory °C (dashed)',cards,g=>v(g.junction_c,'°')+(g.mem_c!=null?' / '+g.mem_c+'°':''));
+ head('mhead','Last 10 min: GPU memory, % of each card (solid); system RAM (grey dotted) '+v((s.history.length?s.history[s.history.length-1]:{}).ram_gib,' / '+s.ram_total_gib+' GiB'),cards,g=>v(gib(g.vram_used_mib),' / '+gib(g.vram_total_mib)+' GiB'));
+ head('chead','Last 10 min: core clock (solid), memory clock (dashed), % of each card’s maximum — peak per 4 s',cards,g=>v(g.sclk_mhz,' MHz')+' / '+v(g.mclk_mhz,' MHz'));
+ const draw=(id,f)=>{const c=$(id);c.replaceChildren();cards.forEach((g,i)=>f(g,H(g),COLORS[i%COLORS.length]).forEach(x=>x&&c.appendChild(x)))};
+ draw('pchart',(g,h,col)=>[line(h,'power_w',0,pmax,col),line(h,'cap_w',0,pmax,col,1)]);
+ draw('chart',(g,h,col)=>[line(h,'junction_c',20,110,col),line(h,'mem_c',20,110,col,1)]);
+ draw('mchart',(g,h,col)=>[line(h,'vram_gib',0,g.vram_total_mib/1024||1,col)]);
+ draw('cchart',(g,h,col)=>[line(h,'sclk_mhz',0,g.sclk_max_mhz||3600,col),line(h,'mclk_mhz',0,g.mclk_max_mhz||1300,col,1)]);
+ const ram=line(s.history,'ram_gib',0,s.ram_total_gib||64,'#8a8a82',2);if(ram)$('mchart').appendChild(ram);
+ const ids=cards.map(g=>g.pci).join();
+ if(ids!==cardIds){cardIds=ids;$('cards').replaceChildren(...cards.map((g,i)=>{const sec=el('section'),h=el('h2');h.appendChild(key(i,'GPU '+i+' · '+g.name+' · '+g.pci));const t=el('div',null,'grid');t.id='tiles-'+i;sec.append(h,t,powerCard(g,{i:i}));return sec}))}
+ cards.forEach((g,i)=>$('tiles-'+i).replaceChildren(capTile(g),tile('Power draw',g.power_w,'W',frac(g.power_w,g.cap_max_w)),
+  tempTile(g.vendor==='nvidia'?'GPU temperature':'Junction',g.junction_c,g.junction_crit),tempTile('Memory',g.mem_c,g.mem_crit),tempTile('Edge',g.edge_c,g.edge_crit),fanTile(g)));
+ $('cpu').replaceChildren(tile('CPU',s.cpu_c,'°C'))}
+let multi=false;
+function showTab(){const t=multi&&location.hash==='#power'?'power':'overview';$('tab-overview').hidden=t!=='overview';$('tab-power').hidden=t!=='power';
+ document.querySelectorAll('#tabs button').forEach(b=>b.setAttribute('aria-selected',b.dataset.tab===t))}
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{history.replaceState(null,'','#'+b.dataset.tab);showTab()});
 async function doSwitch(n,title,restart){
  if(!confirm((restart?'Restart ':'Switch to ')+title+'? The current model stops serving while the new one loads (a few minutes). If it fails, the previous profile is restored.'))return;
  const x=await fetch('api/switch',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'status-page'},body:JSON.stringify({profile:n,force:!!restart})});const j=await x.json();
@@ -452,21 +512,9 @@ async function load(){
  const r=$('run');r.replaceChildren();row(r,['Engine','Port','Model served','Context','Up'],1);
  if(!s.running.length)row(r,['nothing running']);
  s.running.forEach(p=>{const m=s.served.filter(x=>x.port===p.port);row(r,[p.engine,p.port,m.map(x=>x.id).join(', ')||'—',m.map(x=>x.context).filter(Boolean).join(', ')||'—',fmtUp(p.uptime_s)])});
- renderProfiles(s.inference,s.models);const g=s.gpu,G=$('gpu');if(!pwInit)initPower(g);G.replaceChildren();
- G.append(tile('Power limit',g.cap_w,'W (stock '+g.cap_default_w+', range '+g.cap_min_w+'–'+g.cap_max_w+')',g.cap_w/g.cap_max_w,g.cap_w<g.cap_default_w?'warn':''),
-  tile('Junction',g.junction_c,'°C / '+g.junction_crit,g.junction_c/g.junction_crit,tcls(g.junction_c,g.junction_crit)),
-  tile('Memory',g.mem_c,'°C / '+g.mem_crit,g.mem_c/g.mem_crit,tcls(g.mem_c,g.mem_crit)),tile('Edge',g.edge_c,'°C / '+g.edge_crit,g.edge_c/g.edge_crit,tcls(g.edge_c,g.edge_crit)),
-  tile('Fan',g.fan_rpm,'rpm',g.fan_rpm/g.fan_max),tile('GPU busy',g.busy_pct,'%',g.busy_pct/100),tile('VRAM',Math.round(g.vram_used_mib/102.4)/10,'GiB / '+Math.round(g.vram_total_mib/102.4)/10,g.vram_used_mib/g.vram_total_mib),
-  tile('Core clock',g.sclk_mhz,'MHz'),tile('Memory clock',g.mclk_mhz,'MHz'),tile('CPU',g.cpu_c,'°C'));
- const pc=$('pchart');pc.replaceChildren();const lp=s.history.length?s.history[s.history.length-1]:{};
- $('phead').textContent='Last 10 min: power draw (blue) '+(lp.power_w!=null?lp.power_w+' W':'–')+', limit (dashed) '+(g.cap_w!=null?g.cap_w+' W':'–')+' — scaled to 0–'+g.cap_max_w+' W';
- [line(s.history,'power_w',0,g.cap_max_w,'#2b5fad'),line(s.history,'cap_w',0,g.cap_max_w,'#8a8a82',1)].forEach(x=>x&&pc.appendChild(x));
- const cc=$('cchart');cc.replaceChildren();const lc=s.history.length?s.history[s.history.length-1]:{};
- $('chead').textContent='Last 10 min: core clock (blue) '+(lc.sclk_mhz!=null?lc.sclk_mhz+' MHz':'–')+', memory clock (orange) '+(lc.mclk_mhz!=null?lc.mclk_mhz+' MHz':'–')+' — peak per 4 s; scaled to 0–3600 and 0–1300 MHz';
- [line(s.history,'sclk_mhz',0,3600,'#2b5fad'),line(s.history,'mclk_mhz',0,1300,'#dd8a2b')].forEach(x=>x&&cc.appendChild(x));
- const mc=$('mchart');mc.replaceChildren();$('mhead').textContent=mlabel(s.history,s);
- [line(s.history,'vram_gib',0,s.vram_total_gib||32,'#2b5fad'),line(s.history,'ram_gib',0,s.ram_total_gib||64,'#dd8a2b')].forEach(x=>x&&mc.appendChild(x));
- const c=$('chart');c.replaceChildren();[line(s.history,'junction_c',30,110,'#c53030'),line(s.history,'mem_c',30,110,'#dd8a2b')].forEach(x=>x&&c.appendChild(x));
+ renderProfiles(s.inference,s.models);
+ multi=s.gpus.length>1;$('tabs').hidden=$('legend').hidden=!multi;$('single').hidden=multi;$('gpuhead').textContent=multi?'GPUs':'GPU';showTab();
+ if(multi)renderMulti(s);else renderSingle(s);
  const E=$('eng');E.replaceChildren();row(E,['Engine','Version','Location','Running'],1);
  s.engines.forEach(e=>{const on=s.running.some(p=>p.engine===e.name);row(E,[e.name,e.installed?e.version:'not installed',e.path,on?el('span','running','pill on'):''])});
  const M=$('mod');M.replaceChildren();row(M,['File','GB','Engine family','Folder'],1);
@@ -543,7 +591,7 @@ def t_status(_):
     s = status()
     inf = s["inference"] or {}
     g = s["gpu"]
-    return {"host": s["host"], "time": s["time"], "gpu": g, "serving": s["served"], "processes": s["running"],
+    return {"host": s["host"], "time": s["time"], "gpu": g, "gpus": s["gpus"], "serving": s["served"], "processes": s["running"],
             "active_profile": inf.get("active"), "service": inf.get("service"), "healthy": inf.get("healthy"), "switch": inf.get("switch"),
             "old_services_running": inf.get("legacy_active"), "units": s["units"]}
 
@@ -557,8 +605,8 @@ def t_profile(a):
 
 
 def t_power(a):
-    w = a.get("watts")
-    code, res = set_power(w) if isinstance(w, int) and not isinstance(w, bool) else (400, {"ok": False, "error": "watts must be a whole number"})
+    pci = a.get("gpu")
+    code, res = set_power(a.get("watts"), None if pci is None else str(pci))
     if code != 200 and not res.get("ok"):
         raise ValueError(res.get("error"))
     return res
@@ -579,12 +627,12 @@ def t_switch(a):
 
 
 TOOLS = {
- "get_status": ("read", t_status, "Everything live: GPU power, power limit, temperatures, fan, memory, what is serving on which port, the active profile, health and switch state.", {}, {}),
+ "get_status": ("read", t_status, "Everything live: for every GPU (gpus) power, power limit, temperatures, fan, memory, what is serving on which port, the active profile, health and switch state.", {}, {}),
  "list_engines": ("read", lambda a: engine_versions(), "Installed inference engines with versions and paths.", {}, {}),
  "list_models": ("read", lambda a: model_files(), "Model files found on the box with directory, name and size.", {}, {}),
  "list_profiles": ("read", lambda a: [_profile_summary(p, _inf()) for p in _inf()["profiles"]], "All profiles: name, title, engine, model, port, which is active, problems (e.g. missing files), whether it is a copy.", {}, {}),
  "get_profile": ("read", t_profile, "One profile with every editable setting: key, type, limits or allowed values, and whether/what it is currently set to.", {"name": {"type": "string"}}, {}),
- "set_power_limit": ("control", t_power, "Set the GPU power limit in watts. Allowed range is the card's own (210 to 300 W); the setting is saved and kept across reboots. 250 W is the current choice: about 2% slower prefill than 300 W and much cooler.", {"watts": {"type": "integer"}}, {}),
+ "set_power_limit": ("control", t_power, "Set one GPU's power limit in watts, within that card's own range (cap_min_w to cap_max_w in get_status); the setting is saved and kept across reboots. gpu is the card's PCI address (pci in get_status) and is required when there is more than one.", {"watts": {"type": "integer"}, "gpu": {"type": "string"}}, {}),
  "switch_profile": ("control", t_switch, "Make a profile the active one. This stops the model that is serving now (production Inkling included) and starts the new one; clients get errors for about 1 to 2 minutes. If the new profile fails to start, the previous one is restored. restart=true restarts the already-active profile to apply saved edits.", {"name": {"type": "string"}, "restart": {"type": "boolean"}}, {"destructiveHint": True}),
  "copy_profile": ("control", lambda a: _act("copy", a, new=str(a.get("new", ""))), "Copy a profile (and its own config file) under a new name: lowercase letters, digits, . _ -.", {"name": {"type": "string"}, "new": {"type": "string"}}, {}),
  "edit_profile": ("control", lambda a: _act("set", a, title=a.get("title"), values=a.get("values") or {}), "Change settings of a profile (get_profile lists the keys, types and limits). values maps key -> value; true for an on/off flag; null removes the setting so the engine default applies. Everything is validated first; nothing is applied if one value is wrong. A backup is kept. Does not affect what is running; call switch_profile with restart=true to apply it to the active profile.", {"name": {"type": "string"}, "title": {"type": "string"}, "values": {"type": "object"}}, {}),
@@ -607,7 +655,7 @@ def mcp_handle(msg, tname, scope):
     if method == "initialize":
         return ok({"protocolVersion": params.get("protocolVersion", "2025-03-26"), "capabilities": {"tools": {}},
                    "serverInfo": {"name": os.uname().nodename, "version": "1.0"},
-                   "instructions": "Manage the inference box: GPU power limit, engines, models and profiles. Profiles are saved launch configs; exactly one is active and serves on port " + str(PORT) + ". Switching takes the serving model offline for 1 to 2 minutes. Prefer get_status first."})
+                   "instructions": "Manage the inference box: GPU power limits, engines, models and profiles. Profiles are saved launch configs; exactly one is active and serves on port " + str(PORT) + ". Switching takes the serving model offline for 1 to 2 minutes. Prefer get_status first."})
     if method == "ping":
         return ok({})
     if method == "tools/list":
@@ -746,8 +794,8 @@ class H(BaseHTTPRequestHandler):
                 elif self.path.split("?")[0] == "/api/profile":
                     code, res = profile_action(data)
                 else:
-                    w = data.get("watts")
-                    code, res = set_power(w) if isinstance(w, int) and not isinstance(w, bool) else (400, {"ok": False, "error": "watts must be a whole number"})
+                    pci = data.get("gpu")
+                    code, res = set_power(data.get("watts"), None if pci is None else str(pci))
             except Exception:
                 code, res = 400, {"ok": False, "error": "bad request"}
         body = json.dumps(res).encode()

@@ -46,6 +46,7 @@ def defaults():
         "extra_ports": [8097],   # also asked for /v1/models by the status page
         "page_port": 8090,
         "gpu_pci": None,         # e.g. "0000:03:00.0"; null = autodetect
+        "gpus": None,            # list of PCI addresses to show and control, in this order; null = gpu_pci, else every GPU
     }
 
 
@@ -56,6 +57,10 @@ def _need(ok, what):
 
 def _is_port(v):
     return isinstance(v, int) and not isinstance(v, bool) and 0 < v < 65536
+
+
+def _is_pci(v):
+    return isinstance(v, str) and bool(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", v))
 
 
 def _strings(v):
@@ -87,8 +92,9 @@ def validate(c):
     _need(_strings(c["search_roots"]), "search_roots must be a list of folders")
     _need(_is_port(c["port"]) and _is_port(c["page_port"]), "port and page_port must be port numbers")
     _need(isinstance(c["extra_ports"], list) and all(map(_is_port, c["extra_ports"])), "extra_ports must be a list of port numbers")
-    _need(c["gpu_pci"] is None or (isinstance(c["gpu_pci"], str) and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", c["gpu_pci"])),
-          'gpu_pci must look like "0000:03:00.0" or be null')
+    _need(c["gpu_pci"] is None or _is_pci(c["gpu_pci"]), 'gpu_pci must look like "0000:03:00.0" or be null')
+    _need(c["gpus"] is None or (isinstance(c["gpus"], list) and c["gpus"] and all(map(_is_pci, c["gpus"])) and len(set(c["gpus"])) == len(c["gpus"])),
+          'gpus must be a list of different addresses like "0000:03:00.0", or null')
     return c
 
 
