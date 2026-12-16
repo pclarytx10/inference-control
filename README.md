@@ -116,6 +116,14 @@ python3 ~/status-page/server.py --revoke-token NAME
 claude mcp add --transport http mybox https://<box>/mcp --header "Authorization: Bearer <token>"
 ```
 
+To do both from the machine that runs Claude Code, without the token being displayed (replace `<box>` with the box's host name; you need SSH access to it):
+
+```bash
+T=$(ssh <box> 'python3 ~/status-page/server.py --make-token claude --scope read' | grep '^ms_') && claude mcp add --scope user --transport http <box> http://<box>:8090/mcp --header "Authorization: Bearer $T" >/dev/null && echo added; unset T
+```
+
+Run it in your own terminal, then check with `claude mcp list` and start a new session. `read` only reports; use `control` to let the agent switch profiles and set power limits. The token name (`claude` here) must not already exist on the box. Claude Code keeps the token in plain text in `~/.claude.json`. Over plain `http` it also crosses the network unencrypted, so use this only on a network you trust, or put TLS in front (see [Security notes](#security-notes)) and use the `https` address.
+
 | Tool | Scope | What it does |
 |---|---|---|
 | `get_status` | read | Power, limit, temperatures, fan and memory of every GPU; what is serving, active profile, health, switch state |
