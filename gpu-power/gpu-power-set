@@ -1,14 +1,87 @@
 #!/bin/bash
-# Root helper: set the GPU power limit (W) and remember it for the next boot. Called by the status page via sudo.
-# Usage: gpu-power-set <watts>      accepts only whole numbers inside the card's own min..max range.
+# Root helper: set a GPU's power limit (W) and remember it for the next boot. AMD (sysfs) and NVIDIA (nvidia-smi).
+# Usage: gpu-power-set <pci> <watts>     the status page calls this through sudo; only the cards listed at install time
+#        gpu-power-set <watts>           the first listed card
+#        gpu-power-set apply | restore   boot unit: apply the saved limits | go back to each card's default
+# Accepts only whole numbers inside the card's own min..max range.
 set -e
-W="$1"; [ $# -eq 1 ] && [[ "$W" =~ ^[0-9]{3}$ ]] || { echo "usage: gpu-power-set <watts>"; exit 2; }
-H=$(echo /sys/bus/pci/devices/@GPU_PCI@/hwmon/hwmon*)
-[ -e "$H/power1_cap" ] || { echo "GPU power control not found"; exit 1; }
-MIN=$(( $(cat $H/power1_cap_min) / 1000000 )); MAX=$(( $(cat $H/power1_cap_max) / 1000000 ))
-{ [ "$W" -ge "$MIN" ] && [ "$W" -le "$MAX" ]; } || { echo "$W W is outside this card's $MIN-$MAX W range"; exit 2; }
-echo $((W * 1000000)) > "$H/power1_cap"
-[ "$(cat $H/power1_cap)" = $((W * 1000000)) ] || { echo "card did not accept $W W"; exit 1; }
-echo "$W" > /etc/gpu-power-limit.conf
-logger -t gpu-power-set "power limit set to $W W (via status page, requested by ${SUDO_USER:-root})"
+GPUS="@GPUS@"
+SYS=/sys/bus/pci/devices
+SAVED=/etc/gpu-power-limit.d
+WAIT=60          # seconds `apply` waits for a card's driver at boot
+
+die() { echo "$2"; exit "$1"; }
+usage() { die 2 "usage: gpu-power-set [<pci>] <watts> | apply | restore"; }
+hwmon() { echo "$SYS/$1"/hwmon/hwmon*; }
+smi() { nvidia-smi -i "$1" "${@:2}"; }
+query() { smi "$1" --query-gpu="$2" --format=csv,noheader,nounits; }
+watts_of() { local v; v=$(query "$1" "$2") || return 1; v=${v%.*}; [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"; }
+vendor() { cat "$SYS/$1/vendor" 2>/dev/null || true; }
+
+# set_limit <pci> <watts>: range check, write, read back. Saves nothing.
+set_limit() {
+  local pci=$1 w=$2 min max got h
+  case "$(vendor "$pci")" in
+    0x1002)
+      h=$(hwmon "$pci"); [ -e "$h/power1_cap" ] || { echo "GPU power control not found"; return 1; }
+      min=$(( $(cat "$h/power1_cap_min") / 1000000 )); max=$(( $(cat "$h/power1_cap_max") / 1000000 )) ;;
+    0x10de)
+      min=$(watts_of "$pci" power.min_limit) && max=$(watts_of "$pci" power.max_limit) || { echo "GPU power control not found"; return 1; } ;;
+    *) echo "GPU power control not found"; return 1 ;;
+  esac
+  { [ "$w" -ge "$min" ] && [ "$w" -le "$max" ]; } || { echo "$w W is outside this card's $min-$max W range"; return 2; }
+  if [ "$(vendor "$pci")" = 0x1002 ]; then
+    echo $((w * 1000000)) > "$h/power1_cap"
+    got=$(( $(cat "$h/power1_cap") / 1000000 ))
+  else
+    smi "$pci" -pm 1 >/dev/null 2>&1 || true        # without persistence mode the limit is lost when the driver unloads
+    smi "$pci" -pl "$w" >/dev/null || { echo "card did not accept $w W"; return 1; }
+    got=$(watts_of "$pci" power.limit)
+  fi
+  [ "$got" = "$w" ] || { echo "card did not accept $w W"; return 1; }
+}
+
+default_of() {
+  case "$(vendor "$1")" in
+    0x1002) echo $(( $(cat "$(hwmon "$1")/power1_cap_default") / 1000000 )) ;;
+    0x10de) watts_of "$1" power.default_limit ;;
+    *) return 1 ;;
+  esac
+}
+
+ready() {
+  case "$(vendor "$1")" in
+    0x1002) [ -e "$(hwmon "$1")/power1_cap" ] ;;
+    0x10de) watts_of "$1" power.max_limit >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+case "$#:${1:-}" in
+  1:apply)
+    rc=0
+    for p in $GPUS; do
+      [ -e "$SAVED/$p" ] || continue
+      for ((i = 0; i < WAIT; i++)); do ready "$p" && break; sleep 1; done
+      set_limit "$p" "$(cat "$SAVED/$p")" || { echo "$p: not applied"; rc=1; }
+    done
+    exit $rc ;;
+  1:restore)
+    rc=0
+    for p in $GPUS; do
+      [ -e "$SAVED/$p" ] || continue
+      d=$(default_of "$p") && set_limit "$p" "$d" || { echo "$p: not restored"; rc=1; }
+    done
+    exit $rc ;;
+  1:*) PCI=${GPUS%% *}; W=$1 ;;
+  2:*) PCI=$1; W=$2 ;;
+  *) usage ;;
+esac
+[[ "$W" =~ ^[0-9]{2,4}$ ]] || usage
+case " $GPUS " in *" $PCI "*) ;; *) die 2 "$PCI is not a GPU this helper was installed for" ;; esac
+[[ "$PCI" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || die 2 "not a PCI address: $PCI"
+set_limit "$PCI" "$W" || exit $?
+mkdir -p "$SAVED"
+echo "$W" > "$SAVED/$PCI"
+logger -t gpu-power-set "GPU $PCI power limit set to $W W (requested by ${SUDO_USER:-root})"
 echo "ok $W"

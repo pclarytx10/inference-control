@@ -8,15 +8,20 @@ A profile is ~/inference-profiles/NAME.json: title, engine, model, port, health,
   launcher.py copy SRC NEW        duplicate a profile (and its own config file) under a new name
   launcher.py set NAME            change settings listed in catalog.py (value null = remove, the engine default applies); JSON on stdin
   launcher.py revert NAME         undo the last edit (the last 10 versions are kept in ~/inference-profiles/.backup)
-  launcher.py delete NAME         delete a copy (never a built-in profile, never the active one)
+  launcher.py delete NAME         delete a profile (never the active one); the file is moved to ~/inference-profiles/deleted/
+  launcher.py choices             the engines found on this box and the models each can run, as JSON
+  launcher.py new NAME            a new profile with default settings; reads {"engine": ..., "model": ...} from stdin, both from `choices`
   launcher.py detect [--write] [--consolidate]   propose a config, profiles and model moves for this box as JSON; --write creates the
                                   missing files, --consolidate moves stray model files into the model folders (see detect.py)
+  launcher.py detect --add-engines   add newly installed engines to the existing config file
+A profile made by detect from a systemd unit names it under "source". While such a unit is running or enabled, switch and run
+refuse: the profile would start a second model beside it.
 Web/CLI callers only ever pass a profile NAME and declared setting values; commands come from the saved files, never from a request.
 Settings a profile exposes are listed under "params" (label, type int|enum|model, limits, and where the value lives: an argv flag,
 a key in a Radiance YAML file, or a key in a Strata JSON file). Values are validated against those limits."""
 import fcntl, json, os, re, shutil, socket, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import boxconfig, catalog
+import boxconfig, catalog, unitscan
 
 HOME = os.path.expanduser("~")
 PD = f"{HOME}/inference-profiles"
@@ -53,6 +58,16 @@ def problems(p):
     if p.get("cwd") and not os.path.isdir(ex(p["cwd"])):
         out.append(f"missing folder {ex(p['cwd'])}")
     return out
+
+
+def unit_conflicts():
+    sources = []
+    for n in names():
+        try:
+            sources.append(load(n).get("source") or {})
+        except (OSError, ValueError, AttributeError):
+            pass
+    return unitscan.conflicts(sources)
 
 
 def active():
@@ -108,7 +123,12 @@ def wait_port(p):
 
 
 def cmd_run():
+    if not active():
+        raise SystemExit("no active profile: choose one with `launcher.py switch NAME` or on the status page")
     p = load(active())
+    found = unit_conflicts()
+    if found:
+        raise SystemExit("refusing to start: " + unitscan.advice(found))
     bad = problems(p)
     if bad:
         raise SystemExit("profile " + p["name"] + " cannot start: " + "; ".join(bad))
@@ -406,17 +426,30 @@ def cmd_revert(name):
 
 
 def cmd_delete(name):
-    p = load(name)
-    if not is_copy(p):
-        raise SystemExit("built-in profiles cannot be deleted")
+    load(name)
     if active() == name:
         raise SystemExit("this profile is active; switch to another first")
+    p = load(name)
     cfg = cfg_path(p)
-    if cfg and cfg.startswith(PD) and os.path.basename(cfg).startswith(name + "."):
-        os.remove(cfg)
-    os.remove(f"{PD}/{name}.json")
+    gone = f"{PD}/deleted"
+    os.makedirs(gone, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if cfg and cfg.startswith(PD) and os.path.basename(cfg).startswith(name + ".") and os.path.exists(cfg):
+        os.replace(cfg, f"{gone}/{stamp}-{os.path.basename(cfg)}")
+    os.replace(f"{PD}/{name}.json", f"{gone}/{stamp}-{name}.json")
     shutil.rmtree(f"{BK}/{name}", ignore_errors=True)
     print("deleted")
+
+
+def cmd_new(name):
+    import detect
+    req = json.load(sys.stdin)
+    if not NAME_RE.match(name or "") or name == "state":
+        raise SystemExit("name: lowercase letters, digits, . _ - only")
+    if name in names():
+        raise SystemExit(f"{name} already exists")
+    detect.new_profile(PD, name, str(req.get("engine", "")), str(req.get("model", "")), problems)
+    print(f"created {name}")
 
 
 def cmd_list():
@@ -431,12 +464,14 @@ def cmd_list():
         p = load(n)
         rows.append({"name": n, "title": p.get("title"), "engine": p.get("engine"), "model": p.get("model"), "port": p["port"],
                      "notes": p.get("notes"), "problems": problems(p), "copy": is_copy(p), "copy_of": p.get("copy_of"),
+                     "source_unit": (p.get("source") or {}).get("unit"),
                      "has_backup": os.path.isdir(f"{BK}/{n}") and bool(os.listdir(f"{BK}/{n}")),
                      "options": [dict(o, **dict(zip(("set", "value"), read_opt(p, o)))) for o in options(p)]})
     cur = next((r for r in rows if r["name"] == act), None)
     up = bool(cur and svc == "active" and health(load(act), 2))
     print(json.dumps({"active": act, "service": svc, "healthy": up, "switch": st, "profiles": rows,
-                      "legacy_active": [u for u in LEGACY if sctl("is-active", u) == "active"]}))
+                      "legacy_active": [u for u in LEGACY if sctl("is-active", u) == "active"],
+                      "unit_conflicts": [{"unit": u, "scope": s, "why": w} for u, s, w in unit_conflicts()]}))
 
 
 def wait_ready(p, limit):
@@ -461,6 +496,14 @@ def cmd_switch(name, force=False):
     if leg:
         state(state="failed", profile=name, error=f"old service still running: {', '.join(leg)}; cut over first")
         raise SystemExit(f"refusing: {', '.join(leg)} is active (it would be stopped; cut over first)")
+    found = unit_conflicts()
+    if found:
+        state(state="failed", profile=name, error=unitscan.advice(found))
+        raise SystemExit("refusing: " + unitscan.advice(found))
+    if sctl("is-active", UNIT) in ("inactive", "failed") and not port_free(new["port"], True):
+        err = f"something other than {UNIT} is listening on port {new['port']}; stop it first"
+        state(state="failed", profile=name, error=err)
+        raise SystemExit("refusing: " + err)
     bad = problems(new)
     if bad:
         state(state="failed", profile=name, error="; ".join(bad))
@@ -500,6 +543,14 @@ if __name__ == "__main__":
         sys.exit(cmd_check(a[1:]))
     elif a[:1] == ["list"]:
         cmd_list()
+    elif a == ["detect", "--add-engines"]:
+        import detect
+        print(json.dumps(detect.add_engines(), indent=1))
+    elif a == ["choices"]:
+        import detect
+        print(json.dumps(detect.choices()))
+    elif a[:1] == ["new"] and len(a) == 2:
+        cmd_new(a[1])
     elif a[:1] == ["detect"] and set(a[1:]) <= {"--write", "--consolidate"}:
         import detect
         print(json.dumps(detect.run(PD, problems, write="--write" in a, move_models="--consolidate" in a), indent=1))
