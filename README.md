@@ -72,7 +72,7 @@ What differs between boxes is in `~/.config/inference-control/config.json` (or `
 | `gpu_pci` | PCI address, or null to autodetect. Re-run the installer after changing it: the power helper is written at install time |
 | `gpus` | List of PCI addresses to show and control, in this order, or null: `gpu_pci` if set, else every AMD card with a power cap and every NVIDIA card. Re-run the installer after changing it |
 
-Restart the page after editing: `systemctl --user restart engine-status`. A newly installed engine needs no editing or restart: **Find new engines** on the page adds it. The models list is read from `model_dirs` as you use the page (refreshed at most every 2 minutes).
+Restart the page after editing: `systemctl --user restart engine-status`. A newly installed engine needs no editing or restart: **Find new engines** on the page adds it. An engine installed at several paths (an identical binary in a build folder, an install prefix and `/opt`) is listed once, as the installed copy; for llama.cpp the files beside `llama-server` must match too, because its backend libraries live there. The models list is read from `model_dirs` as you use the page (refreshed at most every 2 minutes).
 
 ```bash
 python3 ~/inference/launcher.py detect                  # read-only: prints proposed config, profiles and model moves as JSON

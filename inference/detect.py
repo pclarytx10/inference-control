@@ -3,7 +3,7 @@ move_models=True (see consolidate.py); never starts, stops, enables or edits a s
 first from the engine services already on the box (see unitscan.py), then from model files in the model folders. The only programs
 run are engine binaries with these exact names, found under the configured search roots or named by a service, owned by root or the
 current user and not world-writable, with --version and a short timeout (and systemctl, for queries)."""
-import glob, json, os, re, stat
+import glob, hashlib, json, os, re, stat
 import boxconfig, consolidate, unitscan
 
 BINARIES = {"llama-server": "llama", "radiance": "radiance", "strata": "strata"}
@@ -34,8 +34,55 @@ def under_terminal(p):
     return p.endswith(os.sep + os.path.join("terminal", "bin", "strata"))
 
 
+_digests = {}
+
+
+def digest(p):
+    s = os.stat(p)
+    key = (p, s.st_size, s.st_mtime_ns)
+    if key not in _digests:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        _digests[key] = h.hexdigest()
+    return _digests[key]
+
+
+def beside(p):
+    """Names and sizes of the other files in a llama-server's folder: llama.cpp's backend libraries (libggml-hip.so, ...) live there and
+    make two copies of the same llama-server different engines. Radiance and Strata binaries stand alone, and a build folder holds
+    other build outputs beside them, so for those nothing is compared."""
+    if os.path.basename(p) != "llama-server":
+        return []
+    d = os.path.dirname(p)
+    try:
+        return sorted((n, os.path.getsize(os.path.join(d, n))) for n in os.listdir(d) if os.path.isfile(os.path.join(d, n)))
+    except OSError:
+        return None
+
+
+def same_binary(a, b):
+    """The same file, or a copy of it: identical bytes (and, for llama-server, the same files beside it). A file is hashed only when
+    sizes already match. It looks no further than that, so two Radiance builds that differ only in their kernels look alike."""
+    ra, rb = os.path.realpath(boxconfig.ex(a)), os.path.realpath(boxconfig.ex(b))
+    if ra == rb:
+        return True
+    try:
+        return (os.path.getsize(ra) == os.path.getsize(rb) and beside(ra) == beside(rb) and beside(ra) is not None
+                and digest(ra) == digest(rb))
+    except OSError:
+        return False
+
+
+def in_build_tree(p):
+    return any(part.startswith("build") for part in p.split(os.sep))
+
+
 def find_binaries(roots, skip=()):
-    """[(path, kind)] for engine binaries under the roots. A link that leads outside every root is ignored."""
+    """[(path, kind)] for engine binaries under the roots. A link that leads outside every root is ignored. A binary that is a copy
+    of one already listed (see same_binary) is left out, keeping the installed copy over one inside a build folder, so one engine
+    installed at several paths is one engine."""
     roots = [boxconfig.ex(r) for r in roots]
     real_roots = [os.path.realpath(r) for r in roots]
     skip = [os.path.realpath(boxconfig.ex(s)) for s in skip]
@@ -53,7 +100,12 @@ def find_binaries(roots, skip=()):
                 if f in BINARIES and real not in seen and any(under(real, r) for r in real_roots) and trusted(real):
                     seen.add(real)
                     found.append((p, BINARIES[f]))
-    return found
+    chosen = []
+    for p, kind in sorted(found, key=lambda x: in_build_tree(x[0])):         # stable: installed copies first, else the order found
+        if not any(same_binary(p, q) for q, _ in chosen):
+            chosen.append((p, kind))
+    keep = {p for p, _ in chosen}
+    return [x for x in found if x[0] in keep]
 
 
 def llama_backend(binary, build):
@@ -253,12 +305,12 @@ def covered(profiles, eng, model):
     """Name of an existing profile that already runs this engine on this model."""
     def real(s):
         return os.path.realpath(boxconfig.ex(s))
-    target, term = real(eng["binary"]), real(os.path.join(eng["entry"]["path"], "terminal")) + "/"
+    term = real(os.path.join(eng["entry"]["path"], "terminal")) + "/"
     for name, p in profiles.items():
         argv = [boxconfig.ex(a) for a in p.get("argv", [])]
         if not argv:
             continue
-        same_engine = target in {real(a) for a in argv}
+        same_engine = any(same_binary(eng["binary"], a) for a in argv if os.path.isabs(a))
         if eng["entry"]["kind"] == "strata":
             same_engine = any(real(a).startswith(term) for a in argv[1:])
         if same_engine and real(model["path"]) in {real(f) for f in p.get("files", []) + argv}:
@@ -401,7 +453,7 @@ def run(pd, problems, write=False, min_model=MIN_MODEL, min_projector=MIN_PROJEC
             skipped.append({"unit": u["unit"], "active": u["active"], "reason": f"profile {old} already covers it"})
             continue
         eng = unit_engine(u)
-        if eng and os.path.realpath(eng["binary"]) not in {os.path.realpath(e["binary"]) for e in engines}:
+        if eng and not any(same_binary(eng["binary"], e["binary"]) for e in engines):
             if eng["entry"]["name"] in {e["entry"]["name"] for e in engines}:
                 eng["entry"]["name"] += f" [{u['unit'].removesuffix('.service')}]"
             engines.append(eng)

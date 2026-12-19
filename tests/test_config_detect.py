@@ -173,6 +173,38 @@ class Detect(Box):
             d = dict(want[default], name=name, path=boxconfig.ex(want[default]["path"]))
             self.assertEqual(got[name], d)
 
+    def test_one_engine_installed_at_several_paths_is_listed_once(self):
+        h, opt = self.home, f"{self.tmp}/opt"
+        same = "echo radiance 2.9"
+        copies = [f"{h}/radiance-290/build-gfx1201/bin/radiance", f"{h}/radiance-290/build-gfx1201/oot/prefix/bin/radiance",
+                  f"{opt}/radiance-290-gfx1201/bin/radiance"]
+        for p in copies:
+            self.program(p, same)
+        self.file(f"{h}/radiance-290/build-gfx1201/bin/radiance-tests", "other build output")    # a build folder holds more than the engine
+        self.program(f"{h}/radiance-300/build/bin/radiance", "echo radiance 3.0")           # another build: stays
+        paths = [p for p, _ in detect.find_binaries([h, opt])]
+        self.assertEqual([p for p in paths if "radiance-290" in p], [copies[2]])             # the installed copy, not the build ones
+        self.assertIn(f"{h}/radiance-300/build/bin/radiance", paths)
+        self.assertIn(self.vk, paths)
+        self.config(search_roots=[h, opt])
+        self.assertEqual(len([e for e in self.detect()["config"]["engines"] if "radiance-290" in e["path"]]), 1)
+
+    def test_same_binary_needs_the_same_bytes_and_the_same_files_beside_it(self):
+        h = self.home
+        a = self.program(f"{h}/a/bin/llama-server", "echo one")
+        b = self.program(f"{h}/b/bin/llama-server", "echo one")
+        c = self.program(f"{h}/c/bin/llama-server", "echo two")                            # same size, other bytes
+        self.assertTrue(detect.same_binary(a, a))
+        self.assertTrue(detect.same_binary(a, b))
+        self.assertFalse(detect.same_binary(a, c))
+        self.file(f"{h}/a/bin/libggml-hip.so", "x" * 10)                                     # a backend only one copy has
+        self.assertFalse(detect.same_binary(a, b))
+        self.file(f"{h}/b/bin/libggml-hip.so", "x" * 99)                                     # same name, other build
+        self.assertFalse(detect.same_binary(a, b))
+        self.file(f"{h}/b/bin/libggml-hip.so", "y" * 10)
+        self.assertTrue(detect.same_binary(a, b))
+        self.assertFalse(detect.same_binary(a, f"{h}/gone/llama-server"))
+
     def test_only_trusted_exact_names_inside_the_roots_are_run(self):
         ran = f"{self.tmp}/ran"
         bait = f"touch {ran}"
@@ -264,7 +296,7 @@ class Profiles(Box):
         self.assertEqual([m["path"] for m in strata[0]["models"]], [parts[0]])
 
     def test_one_profile_per_model_and_no_helpers_or_backups(self):
-        self.program(f"{self.home}/llama.cpp-two/build/bin/llama-server", LLAMA)
+        self.program(f"{self.home}/llama.cpp-two/build/bin/llama-server", LLAMA + "\n# a different build")      # not a copy of the first
         self.program(f"{self.home}/llama.cpp/build/bin.bak-old/llama-server", LLAMA)
         for n in ("trunk40-x.gguf", "Big-PLE-Q8_0.gguf"):
             self.file(f"{self.models}/q/{n}", size=200)
