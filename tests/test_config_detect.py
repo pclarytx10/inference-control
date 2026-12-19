@@ -189,6 +189,27 @@ class Detect(Box):
         self.config(search_roots=[h, opt])
         self.assertEqual(len([e for e in self.detect()["config"]["engines"] if "radiance-290" in e["path"]]), 1)
 
+    def test_an_engine_in_the_config_keeps_its_name_and_version(self):
+        h = self.home
+        other = self.program(f"{h}/aaa/bin/radiance", "echo other build")                   # found first, would be named "Radiance"
+        inst = self.program(f"{h}/inst/bin/radiance", "echo installed")
+        self.config(engines=[{"name": "Radiance", "kind": "radiance", "path": f"{h}/inst", "match": inst, "version": "2.9.0"}])
+        cfg = boxconfig.load()
+        by = {x["binary"]: x for x in detect.detect_engines(cfg)}
+        self.assertEqual(by[inst]["entry"]["name"], "Radiance")                              # the config's name wins the clash
+        self.assertEqual((by[inst]["entry"]["version"], by[inst]["version"]), ("2.9.0", "2.9.0"))
+        self.assertEqual(by[other]["entry"]["name"], "Radiance [aaa/bin]")
+        self.assertNotIn("version", by[other]["entry"])
+        names = [e["name"] for e in detect.choices(100, 10)["engines"]]                      # what New profile offers
+        self.assertIn("Radiance", names)
+        self.assertEqual(len(names), len(set(names)))
+        added = detect.add_engines()["added"]                                                # Find new engines: only what the config lacks
+        self.assertNotIn("Radiance", added)
+        self.assertIn("Radiance [aaa/bin]", added)
+        kept = {e["name"]: e for e in boxconfig.load()["engines"]}
+        self.assertEqual(kept["Radiance"].get("version"), "2.9.0")
+        self.assertEqual(len(kept), len(boxconfig.load()["engines"]))
+
     def test_same_binary_needs_the_same_bytes_and_the_same_files_beside_it(self):
         h = self.home
         a = self.program(f"{h}/a/bin/llama-server", "echo one")

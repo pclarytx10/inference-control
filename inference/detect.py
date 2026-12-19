@@ -149,13 +149,37 @@ def engine_entry(binary, kind):
     return e, ver
 
 
+def listed_engines(cfg):
+    """The engine entries the config file itself lists. With no file, or none under "engines", the built-in defaults apply and are
+    only a fallback: they must not rename what detection finds."""
+    try:
+        with open(boxconfig.path()) as f:
+            return cfg["engines"] if "engines" in json.load(f) else []
+    except (OSError, ValueError):
+        return []
+
+
 def detect_engines(cfg):
-    out, names = [], set()
+    """The engines installed on the box. One that is already listed in the config file keeps that entry's name (and fixed version),
+    so the New profile list and the engine list agree; names from the config are taken first, then the others get a generated one."""
+    in_config = {(boxconfig.ex(c["path"]), c["match"]): c for c in listed_engines(cfg)}
+    found = []
     for binary, kind in find_binaries(cfg["search_roots"], [d["path"] for d in cfg["model_dirs"]]):
         e, ver = engine_entry(binary, kind)
-        if e["name"] in names:
-            e["name"] += f" [{os.path.relpath(os.path.dirname(binary), os.path.dirname(e['path']))}]"
-        names.add(e["name"])
+        c = in_config.get((e["path"], e["match"]))
+        if c:
+            e["name"] = c["name"]
+            if c.get("version"):
+                e["version"] = c["version"]
+                ver = boxconfig.version(e)[0]
+        found.append((binary, e, ver, bool(c)))
+    names = {e["name"] for _, e, _, from_config in found if from_config}
+    out = []
+    for binary, e, ver, from_config in found:
+        if not from_config:
+            if e["name"] in names:
+                e["name"] += f" [{os.path.relpath(os.path.dirname(binary), os.path.dirname(e['path']))}]"
+            names.add(e["name"])
         out.append({"entry": e, "binary": binary, "version": ver})
     return out
 
