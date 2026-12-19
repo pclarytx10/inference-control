@@ -65,7 +65,7 @@ What differs between boxes is in `~/.config/inference-control/config.json` (or `
 
 | Key | What |
 |---|---|
-| `engines` | One entry per engine: `name`, `kind` (`llama`, `radiance`, `strata`), `path`, `match` (a string that identifies it in the process list), and either `probe` (program inside `path` plus arguments) with `regex`, or `"cmake": true` to read the version from `CMakeLists.txt` |
+| `engines` | One entry per engine: `name`, `kind` (`llama`, `radiance`, `strata`), `path`, `match` (a string that identifies it in the process list), and either `probe` (program inside `path` plus arguments) with `regex`, or `"cmake": true` to read the version from `CMakeLists.txt`. Optional `version` (a short string such as `"2.9.0"`) is shown only when the engine cannot report its own: Radiance has no `--version`, so an installed copy without its source tree shows `?` unless you set it |
 | `model_dirs` | `path`, `label`, `extensions` |
 | `search_roots` | Where `detect` looks (default: home, `/opt`, `/usr/local`) |
 | `port`, `page_port`, `extra_ports` | Port profiles serve on (8081), page port (8090), other ports asked for `/v1/models` |

@@ -75,7 +75,9 @@ class Config(Box):
         for bad in ({"prot": 1}, {"port": "8081"}, {"gpu_pci": "03:00"}, {"model_dirs": [{"path": "rel"}]},
                     {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "vllm"}]},
                     {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["/bin/sh"], "regex": "(.)"}]},
-                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["bin/x"], "regex": "none"}]}):
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["bin/x"], "regex": "none"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "radiance", "version": "<b>2.9</b>"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "radiance", "version": 2.9}]}):
             self.file(boxconfig.path(), json.dumps(bad))
             with self.assertRaises(boxconfig.ConfigError, msg=bad):
                 boxconfig.load()
@@ -111,6 +113,22 @@ class Versions(Box):
         self.assertEqual(boxconfig.version(dict(base, probe=["bin/none"], regex="(.)")), ("?", False))
         self.program(f"{root}/bin/slow", "sleep 5")
         self.assertEqual(boxconfig.version(dict(base, probe=["bin/slow"], regex="(.)"), timeout=0.2), ("?", True))
+
+    def test_fixed_version_is_only_a_fallback(self):
+        root = f"{self.home}/r"
+        self.program(f"{root}/bin/radiance", "echo 'E no --version here'")        # an installed Radiance that prints no version
+        base = {"name": "r", "path": root, "match": "r", "kind": "radiance", "version": "2.9.0"}
+        probe = dict(base, probe=["bin/radiance", "--version"], regex=r"(\d+\.\d+[\d.]*)")
+        self.assertEqual(boxconfig.version(probe), ("2.9.0", True))                  # probe finds nothing: the fixed one
+        self.assertEqual(boxconfig.version(base), ("2.9.0", True))                   # no probe at all
+        self.assertEqual(boxconfig.version(dict(base, path=f"{self.home}/gone")), ("?", False))     # not installed: no version to claim
+        self.assertEqual(boxconfig.version(dict(probe, probe=["bin/none", "--version"])), ("?", False))
+        self.program(f"{root}/bin/radiance", "echo 'radiance 3.1.0'")
+        self.assertEqual(boxconfig.version(probe), ("3.1.0", True))                  # a real answer wins
+        self.file(f"{root}/CMakeLists.txt", "project(radiance VERSION 2.8.0 LANGUAGES CXX)")
+        self.assertEqual(boxconfig.version(dict(base, cmake=True)), ("2.8.0", True))
+        self.file(boxconfig.path(), json.dumps({"engines": [base]}))
+        self.assertEqual(boxconfig.load()["engines"][0]["version"], "2.9.0")
 
 
 class Models(Box):
