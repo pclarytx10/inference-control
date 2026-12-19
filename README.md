@@ -65,14 +65,14 @@ What differs between boxes is in `~/.config/inference-control/config.json` (or `
 
 | Key | What |
 |---|---|
-| `engines` | One entry per engine: `name`, `kind` (`llama`, `radiance`, `strata`), `path`, `match` (a string that identifies it in the process list), and either `probe` (program inside `path` plus arguments) with `regex`, or `"cmake": true` to read the version from `CMakeLists.txt` |
+| `engines` | One entry per engine: `name`, `kind` (`llama`, `radiance`, `strata`), `path`, `match` (a string that identifies it in the process list), and either `probe` (program inside `path` plus arguments) with `regex`, or `"cmake": true` to read the version from `CMakeLists.txt`. Optional `version` (a short string such as `"2.9.0"`) is shown only when the engine cannot report its own: Radiance has no `--version`, so an installed copy without its source tree shows `?` unless you set it |
 | `model_dirs` | `path`, `label`, `extensions` |
 | `search_roots` | Where `detect` looks (default: home, `/opt`, `/usr/local`) |
 | `port`, `page_port`, `extra_ports` | Port profiles serve on (8081), page port (8090), other ports asked for `/v1/models` |
 | `gpu_pci` | PCI address, or null to autodetect. Re-run the installer after changing it: the power helper is written at install time |
 | `gpus` | List of PCI addresses to show and control, in this order, or null: `gpu_pci` if set, else every AMD card with a power cap and every NVIDIA card. Re-run the installer after changing it |
 
-Restart the page after editing: `systemctl --user restart engine-status`. A newly installed engine needs no editing or restart: **Find new engines** on the page adds it. The models list is read from `model_dirs` as you use the page (refreshed at most every 2 minutes).
+Restart the page after editing: `systemctl --user restart engine-status`. A newly installed engine needs no editing or restart: **Find new engines** on the page adds it. An engine installed at several paths (an identical binary in a build folder, an install prefix and `/opt`) is listed once, as the installed copy; for llama.cpp the files beside `llama-server` must match too, because its backend libraries live there. An engine already listed in the config file keeps that entry's name and `version` in the New profile list. The models list is read from `model_dirs` as you use the page (refreshed at most every 2 minutes).
 
 ```bash
 python3 ~/inference/launcher.py detect                  # read-only: prints proposed config, profiles and model moves as JSON

@@ -83,6 +83,9 @@ def validate(c):
             except re.error:
                 groups = 0
             _need(groups >= 1, f"engine {e['name']!r}: probe needs a regex with a group for the version")
+        if e.get("version") is not None:
+            _need(isinstance(e["version"], str) and re.fullmatch(r"[\w.+() -]{1,40}", e["version"]),
+                  f"engine {e['name']!r}: version must be a short plain string such as \"2.9.0\"")
     _need(isinstance(c["model_dirs"], list), "model_dirs must be a list")
     for d in c["model_dirs"]:
         _need(isinstance(d, dict) and isinstance(d.get("path"), str) and os.path.isabs(ex(d["path"])), "each model_dirs entry needs an absolute path")
@@ -115,7 +118,15 @@ def load():
 
 
 def version(engine, timeout=10):
-    """(version or "?", installed) for one engine entry."""
+    """(version or "?", installed) for one engine entry. An entry's own "version" is the fallback for an installed engine
+    that cannot report one (the probe fails, or there is none: Radiance has no --version and an installed copy has no source tree)."""
+    ver, installed = _read_version(engine, timeout)
+    if ver == "?" and installed and engine.get("version"):
+        return engine["version"], True
+    return ver, installed
+
+
+def _read_version(engine, timeout):
     root = ex(engine["path"])
     if not os.path.isdir(root):
         return "?", False

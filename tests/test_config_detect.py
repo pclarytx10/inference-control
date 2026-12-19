@@ -75,7 +75,9 @@ class Config(Box):
         for bad in ({"prot": 1}, {"port": "8081"}, {"gpu_pci": "03:00"}, {"model_dirs": [{"path": "rel"}]},
                     {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "vllm"}]},
                     {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["/bin/sh"], "regex": "(.)"}]},
-                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["bin/x"], "regex": "none"}]}):
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "llama", "probe": ["bin/x"], "regex": "none"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "radiance", "version": "<b>2.9</b>"}]},
+                    {"engines": [{"name": "x", "path": "/x", "match": "x", "kind": "radiance", "version": 2.9}]}):
             self.file(boxconfig.path(), json.dumps(bad))
             with self.assertRaises(boxconfig.ConfigError, msg=bad):
                 boxconfig.load()
@@ -111,6 +113,22 @@ class Versions(Box):
         self.assertEqual(boxconfig.version(dict(base, probe=["bin/none"], regex="(.)")), ("?", False))
         self.program(f"{root}/bin/slow", "sleep 5")
         self.assertEqual(boxconfig.version(dict(base, probe=["bin/slow"], regex="(.)"), timeout=0.2), ("?", True))
+
+    def test_fixed_version_is_only_a_fallback(self):
+        root = f"{self.home}/r"
+        self.program(f"{root}/bin/radiance", "echo 'E no --version here'")        # an installed Radiance that prints no version
+        base = {"name": "r", "path": root, "match": "r", "kind": "radiance", "version": "2.9.0"}
+        probe = dict(base, probe=["bin/radiance", "--version"], regex=r"(\d+\.\d+[\d.]*)")
+        self.assertEqual(boxconfig.version(probe), ("2.9.0", True))                  # probe finds nothing: the fixed one
+        self.assertEqual(boxconfig.version(base), ("2.9.0", True))                   # no probe at all
+        self.assertEqual(boxconfig.version(dict(base, path=f"{self.home}/gone")), ("?", False))     # not installed: no version to claim
+        self.assertEqual(boxconfig.version(dict(probe, probe=["bin/none", "--version"])), ("?", False))
+        self.program(f"{root}/bin/radiance", "echo 'radiance 3.1.0'")
+        self.assertEqual(boxconfig.version(probe), ("3.1.0", True))                  # a real answer wins
+        self.file(f"{root}/CMakeLists.txt", "project(radiance VERSION 2.8.0 LANGUAGES CXX)")
+        self.assertEqual(boxconfig.version(dict(base, cmake=True)), ("2.8.0", True))
+        self.file(boxconfig.path(), json.dumps({"engines": [base]}))
+        self.assertEqual(boxconfig.load()["engines"][0]["version"], "2.9.0")
 
 
 class Models(Box):
@@ -154,6 +172,59 @@ class Detect(Box):
         for name, default in (("llama.cpp qwen4 (Vulkan)", "llama.cpp qwen4 (Vulkan)"), ("Radiance 2.8", "Radiance 2.8"), ("Strata 0.2.24", "Strata")):
             d = dict(want[default], name=name, path=boxconfig.ex(want[default]["path"]))
             self.assertEqual(got[name], d)
+
+    def test_one_engine_installed_at_several_paths_is_listed_once(self):
+        h, opt = self.home, f"{self.tmp}/opt"
+        same = "echo radiance 2.9"
+        copies = [f"{h}/radiance-290/build-gfx1201/bin/radiance", f"{h}/radiance-290/build-gfx1201/oot/prefix/bin/radiance",
+                  f"{opt}/radiance-290-gfx1201/bin/radiance"]
+        for p in copies:
+            self.program(p, same)
+        self.file(f"{h}/radiance-290/build-gfx1201/bin/radiance-tests", "other build output")    # a build folder holds more than the engine
+        self.program(f"{h}/radiance-300/build/bin/radiance", "echo radiance 3.0")           # another build: stays
+        paths = [p for p, _ in detect.find_binaries([h, opt])]
+        self.assertEqual([p for p in paths if "radiance-290" in p], [copies[2]])             # the installed copy, not the build ones
+        self.assertIn(f"{h}/radiance-300/build/bin/radiance", paths)
+        self.assertIn(self.vk, paths)
+        self.config(search_roots=[h, opt])
+        self.assertEqual(len([e for e in self.detect()["config"]["engines"] if "radiance-290" in e["path"]]), 1)
+
+    def test_an_engine_in_the_config_keeps_its_name_and_version(self):
+        h = self.home
+        other = self.program(f"{h}/aaa/bin/radiance", "echo other build")                   # found first, would be named "Radiance"
+        inst = self.program(f"{h}/inst/bin/radiance", "echo installed")
+        self.config(engines=[{"name": "Radiance", "kind": "radiance", "path": f"{h}/inst", "match": inst, "version": "2.9.0"}])
+        cfg = boxconfig.load()
+        by = {x["binary"]: x for x in detect.detect_engines(cfg)}
+        self.assertEqual(by[inst]["entry"]["name"], "Radiance")                              # the config's name wins the clash
+        self.assertEqual((by[inst]["entry"]["version"], by[inst]["version"]), ("2.9.0", "2.9.0"))
+        self.assertEqual(by[other]["entry"]["name"], "Radiance [aaa/bin]")
+        self.assertNotIn("version", by[other]["entry"])
+        names = [e["name"] for e in detect.choices(100, 10)["engines"]]                      # what New profile offers
+        self.assertIn("Radiance", names)
+        self.assertEqual(len(names), len(set(names)))
+        added = detect.add_engines()["added"]                                                # Find new engines: only what the config lacks
+        self.assertNotIn("Radiance", added)
+        self.assertIn("Radiance [aaa/bin]", added)
+        kept = {e["name"]: e for e in boxconfig.load()["engines"]}
+        self.assertEqual(kept["Radiance"].get("version"), "2.9.0")
+        self.assertEqual(len(kept), len(boxconfig.load()["engines"]))
+
+    def test_same_binary_needs_the_same_bytes_and_the_same_files_beside_it(self):
+        h = self.home
+        a = self.program(f"{h}/a/bin/llama-server", "echo one")
+        b = self.program(f"{h}/b/bin/llama-server", "echo one")
+        c = self.program(f"{h}/c/bin/llama-server", "echo two")                            # same size, other bytes
+        self.assertTrue(detect.same_binary(a, a))
+        self.assertTrue(detect.same_binary(a, b))
+        self.assertFalse(detect.same_binary(a, c))
+        self.file(f"{h}/a/bin/libggml-hip.so", "x" * 10)                                     # a backend only one copy has
+        self.assertFalse(detect.same_binary(a, b))
+        self.file(f"{h}/b/bin/libggml-hip.so", "x" * 99)                                     # same name, other build
+        self.assertFalse(detect.same_binary(a, b))
+        self.file(f"{h}/b/bin/libggml-hip.so", "y" * 10)
+        self.assertTrue(detect.same_binary(a, b))
+        self.assertFalse(detect.same_binary(a, f"{h}/gone/llama-server"))
 
     def test_only_trusted_exact_names_inside_the_roots_are_run(self):
         ran = f"{self.tmp}/ran"
@@ -246,7 +317,7 @@ class Profiles(Box):
         self.assertEqual([m["path"] for m in strata[0]["models"]], [parts[0]])
 
     def test_one_profile_per_model_and_no_helpers_or_backups(self):
-        self.program(f"{self.home}/llama.cpp-two/build/bin/llama-server", LLAMA)
+        self.program(f"{self.home}/llama.cpp-two/build/bin/llama-server", LLAMA + "\n# a different build")      # not a copy of the first
         self.program(f"{self.home}/llama.cpp/build/bin.bak-old/llama-server", LLAMA)
         for n in ("trunk40-x.gguf", "Big-PLE-Q8_0.gguf"):
             self.file(f"{self.models}/q/{n}", size=200)
