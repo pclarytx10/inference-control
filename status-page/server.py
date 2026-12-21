@@ -121,7 +121,7 @@ def running():
         if len(parts) < 3:
             continue
         pid, et, args = parts
-        if not re.search(r"llama-server|build/bin/radiance|serve/server\.py|strata-inkling|/bin/strata", args):
+        if not re.search(r"llama-server|/bin/radiance(?:\s|$)|serve/server\.py|strata-inkling|/bin/strata", args):
             continue
         eng = next((e["name"] for e in ENGINES if e["match"] in args), None)
         if not eng and "radiance" in args:
@@ -129,13 +129,22 @@ def running():
         if not eng:
             eng = "Strata" if "strata" in args.lower() else "llama.cpp"
         port = re.search(r"--port[ =](\d+)", args)
-        if not port:
-            continue  # helper processes (e.g. Strata's engine child) are not separate servers
         files = set(re.findall(r"([\w.+-]+\.(?:gguf|rad|strata|safetensors))", args))
         cfg = re.search(r"--config[ =](\S+)", args)
+        cfg_text = ""
         if cfg and os.path.isfile(cfg.group(1)) and os.path.getsize(cfg.group(1)) < 65536:
-            files |= set(re.findall(r"([\w.+-]+\.(?:gguf|rad|strata|safetensors))", rd(cfg.group(1), "")))
-        procs.append({"pid": int(pid), "uptime_s": int(et), "engine": eng, "port": int(port.group(1)) if port else None, "cmd": args[:160], "files": sorted(files)})
+            cfg_text = rd(cfg.group(1), "")
+            files |= set(re.findall(r"([\w.+-]+\.(?:gguf|rad|strata|safetensors))", cfg_text))
+        pnum = int(port.group(1)) if port else None
+        if pnum is None and cfg_text:  # Radiance keeps its port in the config file, not on the command line
+            m = re.search(r"^\s*[\"']?port[\"']?\s*[:=]\s*[\"']?(\d+)", cfg_text, re.M | re.I)
+            pnum = int(m.group(1)) if m else None
+        if pnum is None:  # last resort: a listening socket owned by this pid
+            m = re.search(r":(\d+)\s.*pid=%s," % pid, run(["ss", "-ltnpH"]))
+            pnum = int(m.group(1)) if m else None
+        if pnum is None:
+            continue  # helper processes (e.g. Strata's engine child) are not separate servers
+        procs.append({"pid": int(pid), "uptime_s": int(et), "engine": eng, "port": pnum, "cmd": args[:160], "files": sorted(files)})
     served = []
     for port in PORTS:
         try:
