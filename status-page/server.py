@@ -121,7 +121,7 @@ def running():
         if len(parts) < 3:
             continue
         pid, et, args = parts
-        if not re.search(r"llama-server|build/bin/radiance|serve/server\.py|strata-inkling|/bin/strata", args):
+        if not re.search(r"llama-server|/bin/radiance(?:\s|$)|serve/server\.py|strata-inkling|/bin/strata", args):
             continue
         eng = next((e["name"] for e in ENGINES if e["match"] in args), None)
         if not eng and "radiance" in args:
