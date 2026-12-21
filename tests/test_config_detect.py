@@ -247,6 +247,7 @@ class Detect(Box):
         self.assertEqual(sorted(by_kind), ["llama", "radiance"])
         self.assertEqual([p["problems"] for p in by_kind.values()], [[], []])
         self.assertIn("--mmproj", by_kind["llama"]["profile"]["argv"])
+        self.assertIn("--metrics", by_kind["llama"]["profile"]["argv"])
         rad = by_kind["radiance"]
         self.assertTrue(rad["profile"]["strict_port"])
         self.assertIn(f"model: {self.models}/r.rad", list(rad["create"].values())[0])
